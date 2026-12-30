@@ -1,28 +1,45 @@
+use async_zip::base::write::ZipFileWriter;
+use async_zip::{Compression, ZipEntryBuilder};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as base64};
 use fs_err::File;
+use futures::io::{AllowStdIo, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use futures_lite::future::block_on;
 use globset::{GlobSet, GlobSetBuilder};
+use itertools::Itertools;
 use rustc_hash::FxHashSet;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
-use std::io::{BufReader, Read, Seek, Write};
+use std::io::{Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::{io, mem};
 use tracing::{debug, trace};
 use walkdir::WalkDir;
-use zip::{CompressionMethod, ZipWriter};
 
 use uv_distribution_filename::WheelFilename;
-use uv_fs::Simplified;
+use uv_fs::{Simplified, normalize_path};
 use uv_globfilter::{GlobDirFilter, PortableGlobParser};
 use uv_platform_tags::{AbiTag, LanguageTag, PlatformTag};
 use uv_preview::PreviewFeature;
+use uv_pypi_types::{BuildKind, Metadata23};
 use uv_warnings::warn_user_once;
 
 use crate::metadata::DEFAULT_EXCLUDES;
 use crate::{
     BuildBackendSettings, DirectoryWriter, Error, FileList, ListWriter, PyProjectToml,
-    error_on_venv, find_roots,
+    compare_build_entries, error_on_venv, find_roots, write_directory_once,
+    write_file_with_directories,
 };
+
+// Files at or below this size are buffered and written with `write_entry_whole`,
+// which was fastest in wheel-writer benchmarks because it can write final ZIP
+// headers without per-chunk async writes. The 16 MiB limit keeps typical source
+// files on that fast path without buffering very large data files wholesale.
+const WHOLE_FILE_ZIP_ENTRY_LIMIT: u64 = 16 * 1024 * 1024;
+// Buffer size for the large-file streaming fallback. 128 KiB was enough to cut
+// down read/write loop overhead compared to the 8 KiB default while remaining a
+// small fixed allocation for entries that are too large for `write_entry_whole`.
+const ZIP_STREAM_BUFFER_SIZE: usize = 128 * 1024;
 
 /// Build a wheel from the source tree and place it in the output directory.
 pub fn build_wheel(
@@ -33,9 +50,7 @@ pub fn build_wheel(
     show_warnings: bool,
 ) -> Result<WheelFilename, Error> {
     let pyproject_toml = PyProjectToml::parse(&source_tree.join("pyproject.toml"))?;
-    for warning in pyproject_toml.check_build_system(uv_version) {
-        warn_user_once!("{warning}");
-    }
+    pyproject_toml.warn_build_system(uv_version, BuildKind::Wheel);
     crate::check_metadata_directory(source_tree, metadata_directory, &pyproject_toml)?;
 
     let filename = WheelFilename::new(
@@ -50,14 +65,14 @@ pub fn build_wheel(
     );
 
     let wheel_path = wheel_dir.join(filename.to_string());
-    debug!("Writing wheel at {}", wheel_path.user_display());
+    debug!("Writing wheel at `{}`", wheel_path.user_display());
 
     if wheel_path.exists() {
         fs_err::remove_file(&wheel_path)?;
     }
 
     let temp_file = uv_fs::tempfile_in(wheel_dir)?;
-    let wheel_writer = ZipDirectoryWriter::new_wheel(temp_file.as_file());
+    let wheel_writer = ZipDirectoryWriter::new(temp_file.as_file(), Compression::Deflate);
 
     write_wheel(
         source_tree,
@@ -82,9 +97,7 @@ pub fn list_wheel(
     show_warnings: bool,
 ) -> Result<(WheelFilename, FileList), Error> {
     let pyproject_toml = PyProjectToml::parse(&source_tree.join("pyproject.toml"))?;
-    for warning in pyproject_toml.check_build_system(uv_version) {
-        warn_user_once!("{warning}");
-    }
+    pyproject_toml.warn_build_system(uv_version, BuildKind::Wheel);
 
     let filename = WheelFilename::new(
         pyproject_toml.name().clone(),
@@ -118,32 +131,9 @@ fn write_wheel(
     mut wheel_writer: impl DirectoryWriter,
     show_warnings: bool,
 ) -> Result<(), Error> {
-    let settings = pyproject_toml
-        .settings()
-        .cloned()
-        .unwrap_or_else(BuildBackendSettings::default);
+    let settings = pyproject_toml.settings();
 
-    // Wheel excludes
-    let mut excludes: Vec<String> = Vec::new();
-    if settings.default_excludes {
-        excludes.extend(DEFAULT_EXCLUDES.iter().map(ToString::to_string));
-    }
-    for exclude in settings.wheel_exclude {
-        // Avoid duplicate entries.
-        if !excludes.contains(&exclude) {
-            excludes.push(exclude);
-        }
-    }
-    // The wheel must not include any files excluded by the source distribution (at least until we
-    // have files generated in the source dist -> wheel build step).
-    for exclude in &settings.source_exclude {
-        // Avoid duplicate entries.
-        if !excludes.contains(exclude) {
-            excludes.push(exclude.clone());
-        }
-    }
-    debug!("Wheel excludes: {:?}", excludes);
-    let exclude_matcher = build_exclude_matcher(excludes)?;
+    let exclude_matcher = build_wheel_exclude_matcher(&settings)?;
 
     debug!("Adding content files to wheel");
     let (src_root, module_relative) = find_roots(
@@ -156,21 +146,10 @@ fn write_wheel(
     )?;
 
     let mut files_visited = 0;
-    let mut prefix_directories = FxHashSet::default();
+    let mut written_directories = FxHashSet::<PathBuf>::default();
     for module_relative in module_relative {
-        // For convenience, have directories for the whole tree in the wheel
-        for ancestor in module_relative.ancestors().skip(1) {
-            if ancestor == Path::new("") {
-                continue;
-            }
-            // Avoid duplicate directories in the zip.
-            if prefix_directories.insert(ancestor.to_path_buf()) {
-                wheel_writer.write_directory(&ancestor.portable_display().to_string())?;
-            }
-        }
-
         for entry in WalkDir::new(src_root.join(module_relative))
-            .sort_by_file_name()
+            .sort_by(compare_build_entries)
             .into_iter()
             .filter_entry(|entry| !exclude_matcher.is_match(entry.path()))
         {
@@ -182,8 +161,8 @@ fn write_wheel(
             files_visited += 1;
             if files_visited > 10000 {
                 warn_user_once!(
-                    "Visited more than 10,000 files for wheel build. \
-                Consider using more constrained includes or more excludes."
+                    "Visited more than 10,000 files for wheel build";
+                hint: "Consider narrowing the includes or adding more excludes"
                 );
             }
 
@@ -204,15 +183,26 @@ fn write_wheel(
 
             error_on_venv(entry.file_name(), entry.path())?;
 
-            let entry_path = entry_path.portable_display().to_string();
-            debug!("Adding to wheel: {entry_path}");
-            wheel_writer.write_dir_entry(&entry, &entry_path)?;
+            if entry.file_type().is_dir() {
+                continue;
+            }
+
+            debug!("Adding to wheel: {}", entry_path.user_display());
+            write_file_with_directories(
+                &mut wheel_writer,
+                &mut written_directories,
+                Path::new(""),
+                entry_path,
+                entry.path(),
+            )?;
         }
     }
     debug!("Visited {files_visited} files for wheel build");
 
-    // Add the license files
-    if pyproject_toml.license_files_wheel().next().is_some() {
+    let metadata = pyproject_toml.to_metadata(source_tree)?;
+
+    // Add the license files validated for the metadata.
+    if !metadata.license_files.is_empty() {
         debug!("Adding license files");
         let license_dir = format!(
             "{}-{}.dist-info/licenses/",
@@ -220,53 +210,33 @@ fn write_wheel(
             pyproject_toml.version()
         );
 
-        wheel_subdir_from_globs(
-            source_tree,
-            &license_dir,
-            pyproject_toml.license_files_wheel(),
-            &mut wheel_writer,
-            "project.license-files",
-        )?;
-    }
-
-    // Add the data files
-    for (name, directory) in settings.data.iter() {
-        debug!(
-            "Adding {name} data files from: {}",
-            directory.user_display()
-        );
-        if directory
-            .components()
-            .next()
-            .is_some_and(|component| !matches!(component, Component::CurDir | Component::Normal(_)))
-        {
-            return Err(Error::InvalidDataRoot {
-                name: name.to_string(),
-                path: directory.to_path_buf(),
-            });
+        let license_dir = Path::new(&license_dir);
+        write_directory_once(&mut wheel_writer, &mut written_directories, license_dir)?;
+        for license_file in &metadata.license_files {
+            write_file_with_directories(
+                &mut wheel_writer,
+                &mut written_directories,
+                license_dir,
+                Path::new(license_file),
+                &source_tree.join(license_file),
+            )?;
         }
-        let data_dir = format!(
-            "{}-{}.data/{}/",
-            pyproject_toml.name().as_dist_info_name(),
-            pyproject_toml.version(),
-            name
-        );
-
-        wheel_subdir_from_globs(
-            &source_tree.join(directory),
-            &data_dir,
-            &["**".to_string()],
-            &mut wheel_writer,
-            &format!("tool.uv.build-backend.data.{name}"),
-        )?;
     }
+
+    write_data_files(
+        source_tree,
+        pyproject_toml,
+        settings.data.iter(),
+        &exclude_matcher,
+        &mut wheel_writer,
+    )?;
 
     debug!("Adding metadata files to wheel");
     let dist_info_dir = write_dist_info(
         &mut wheel_writer,
         pyproject_toml,
         filename,
-        source_tree,
+        &metadata,
         uv_version,
     )?;
     wheel_writer.close(&dist_info_dir)?;
@@ -283,13 +253,9 @@ pub fn build_editable(
     show_warnings: bool,
 ) -> Result<WheelFilename, Error> {
     let pyproject_toml = PyProjectToml::parse(&source_tree.join("pyproject.toml"))?;
-    for warning in pyproject_toml.check_build_system(uv_version) {
-        warn_user_once!("{warning}");
-    }
-    let settings = pyproject_toml
-        .settings()
-        .cloned()
-        .unwrap_or_else(BuildBackendSettings::default);
+    pyproject_toml.warn_build_system(uv_version, BuildKind::Editable);
+    let settings = pyproject_toml.settings();
+    let exclude_matcher = build_wheel_exclude_matcher(&settings)?;
 
     crate::check_metadata_directory(source_tree, metadata_directory, &pyproject_toml)?;
 
@@ -305,16 +271,17 @@ pub fn build_editable(
     );
 
     let wheel_path = wheel_dir.join(filename.to_string());
-    debug!("Writing wheel at {}", wheel_path.user_display());
+    debug!("Writing wheel at `{}`", wheel_path.user_display());
 
     if wheel_path.exists() {
         fs_err::remove_file(&wheel_path)?;
     }
 
     let temp_file = uv_fs::tempfile_in(wheel_dir)?;
-    let mut wheel_writer = ZipDirectoryWriter::new_wheel(temp_file.as_file());
+    // Editable wheels are temporary, so skip compression.
+    let mut wheel_writer = ZipDirectoryWriter::new(temp_file.as_file(), Compression::Stored);
 
-    debug!("Adding pth file to {}", wheel_path.user_display());
+    debug!("Adding pth file to `{}`", wheel_path.user_display());
     // Check that a module root exists in the directory we're linking from the `.pth` file
     let (src_root, _module_relative) = find_roots(
         source_tree,
@@ -330,12 +297,21 @@ pub fn build_editable(
         src_root.as_os_str().as_encoded_bytes(),
     )?;
 
+    write_data_files(
+        source_tree,
+        &pyproject_toml,
+        settings.data.iter(),
+        &exclude_matcher,
+        &mut wheel_writer,
+    )?;
+
     debug!("Adding metadata files to: {}", wheel_path.user_display());
+    let metadata = pyproject_toml.to_metadata(source_tree)?;
     let dist_info_dir = write_dist_info(
         &mut wheel_writer,
         &pyproject_toml,
         &filename,
-        source_tree,
+        &metadata,
         uv_version,
     )?;
     wheel_writer.close(&dist_info_dir)?;
@@ -347,6 +323,83 @@ pub fn build_editable(
     Ok(filename)
 }
 
+/// Add files configured via `tool.uv.build-backend.data` to a wheel.
+fn write_data_files<'data>(
+    source_tree: &Path,
+    pyproject_toml: &PyProjectToml,
+    data: impl Iterator<Item = (&'static str, &'data Path)>,
+    exclude_matcher: &GlobSet,
+    wheel_writer: &mut impl DirectoryWriter,
+) -> Result<(), Error> {
+    let canonical_source_tree = source_tree.simple_canonicalize()?;
+
+    for (name, directory) in data {
+        let directory = normalize_path(directory);
+        debug!(
+            "Adding {name} data files from: {}",
+            directory.user_display()
+        );
+        if directory
+            .components()
+            .next()
+            .is_some_and(|component| !matches!(component, Component::CurDir | Component::Normal(_)))
+        {
+            return Err(Error::InvalidDataRoot {
+                name: name.to_string(),
+                path: directory.to_path_buf(),
+            });
+        }
+        let data_root = source_tree.join(directory.as_ref());
+        if !data_root
+            .simple_canonicalize()?
+            .starts_with(&canonical_source_tree)
+        {
+            return Err(Error::InvalidDataRoot {
+                name: name.to_string(),
+                path: directory.to_path_buf(),
+            });
+        }
+        let data_dir = format!(
+            "{}-{}.data/{}/",
+            pyproject_toml.name().as_dist_info_name(),
+            pyproject_toml.version(),
+            name
+        );
+
+        wheel_subdir_from_globs(
+            &data_root,
+            &data_dir,
+            &["**".to_string()],
+            wheel_writer,
+            &format!("tool.uv.build-backend.data.{name}"),
+            Some((exclude_matcher, source_tree)),
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Build a globset matcher for all files that must be excluded from a wheel.
+fn build_wheel_exclude_matcher(settings: &BuildBackendSettings) -> Result<GlobSet, Error> {
+    let defaults = if settings.default_excludes {
+        DEFAULT_EXCLUDES
+    } else {
+        &[]
+    };
+    let excludes = defaults.iter().copied().chain(
+        settings
+            .wheel_exclude
+            .iter()
+            .chain(&settings.source_exclude)
+            .map(String::as_str),
+    );
+    debug!(
+        "Wheel excludes: {:?}",
+        excludes.clone().unique().collect::<Vec<_>>()
+    );
+    build_exclude_matcher(excludes)
+}
+
 /// Write the dist-info directory to the output directory without building the wheel.
 pub fn metadata(
     source_tree: &Path,
@@ -354,9 +407,7 @@ pub fn metadata(
     uv_version: &str,
 ) -> Result<String, Error> {
     let pyproject_toml = PyProjectToml::parse(&source_tree.join("pyproject.toml"))?;
-    for warning in pyproject_toml.check_build_system(uv_version) {
-        warn_user_once!("{warning}");
-    }
+    pyproject_toml.warn_build_system(uv_version, BuildKind::Wheel);
 
     let filename = WheelFilename::new(
         pyproject_toml.name().clone(),
@@ -370,15 +421,16 @@ pub fn metadata(
     );
 
     debug!(
-        "Writing metadata files to {}",
+        "Writing metadata files to `{}`",
         metadata_directory.user_display()
     );
     let mut wheel_writer = FilesystemWriter::new(metadata_directory);
+    let metadata = pyproject_toml.to_metadata(source_tree)?;
     let dist_info_dir = write_dist_info(
         &mut wheel_writer,
         &pyproject_toml,
         &filename,
-        source_tree,
+        &metadata,
         uv_version,
     )?;
     wheel_writer.close(&dist_info_dir)?;
@@ -397,35 +449,27 @@ struct RecordEntry {
     /// The urlsafe-base64-nopad encoded SHA256 of the files.
     hash: String,
     /// The size of the file in bytes.
-    size: usize,
+    size: u64,
 }
 
 /// Read the input file and write it both to the hasher and the target file.
-///
-/// We're implementing this tee-ing manually since there is no sync `InspectReader` or std tee
-/// function.
-fn write_hashed(
+async fn write_hashed(
     path: &str,
-    reader: &mut dyn Read,
-    writer: &mut dyn Write,
-) -> Result<RecordEntry, io::Error> {
+    reader: File,
+    mut writer: impl AsyncWrite + Unpin,
+) -> io::Result<RecordEntry> {
+    let mut reader = AllowStdIo::new(reader);
     let mut hasher = Sha256::new();
     let mut size = 0;
-    // 8KB is the default defined in `std::sys_common::io`.
-    let mut buffer = vec![0; 8 * 1024];
+    let mut buffer = vec![0; ZIP_STREAM_BUFFER_SIZE];
     loop {
-        let read = match reader.read(&mut buffer) {
-            Ok(read) => read,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
+        let read = reader.read(&mut buffer).await?;
         if read == 0 {
-            // End of file
             break;
         }
         hasher.update(&buffer[..read]);
-        writer.write_all(&buffer[..read])?;
-        size += read;
+        writer.write_all(&buffer[..read]).await?;
+        size += read as u64;
     }
     Ok(RecordEntry {
         path: path.to_string(),
@@ -462,17 +506,21 @@ fn write_record(
 }
 
 /// Build a globset matcher for excludes.
-pub(crate) fn build_exclude_matcher(
-    excludes: impl IntoIterator<Item = impl AsRef<str>>,
+pub(crate) fn build_exclude_matcher<'a>(
+    excludes: impl IntoIterator<Item = &'a str>,
 ) -> Result<GlobSet, Error> {
     let mut exclude_builder = GlobSetBuilder::new();
+    let mut seen = FxHashSet::default();
     for exclude in excludes {
-        let exclude = exclude.as_ref();
+        if !seen.insert(exclude) {
+            continue;
+        }
+
         // Excludes are unanchored
         let exclude = if let Some(exclude) = exclude.strip_prefix("/") {
-            exclude.to_string()
+            Cow::Borrowed(exclude)
         } else {
-            format!("**/{exclude}").to_string()
+            Cow::Owned(format!("**/{exclude}"))
         };
         let glob = PortableGlobParser::Uv
             .parse(&exclude)
@@ -482,6 +530,7 @@ pub(crate) fn build_exclude_matcher(
             })?;
         exclude_builder.add(glob);
     }
+    drop(seen);
     let exclude_matcher = exclude_builder
         .build()
         .map_err(|err| Error::GlobSetTooLarge {
@@ -500,6 +549,7 @@ fn wheel_subdir_from_globs(
     wheel_writer: &mut impl DirectoryWriter,
     // For error messages
     globs_field: &str,
+    exclude_matcher: Option<(&GlobSet, &Path)>,
 ) -> Result<(), Error> {
     let license_files_globs: Vec<_> = globs
         .into_iter()
@@ -519,15 +569,25 @@ fn wheel_subdir_from_globs(
             source: err,
         })?;
     let matcher =
-        GlobDirFilter::from_globs(&license_files_globs).map_err(|err| Error::GlobSetTooLarge {
+        GlobDirFilter::from_globs(license_files_globs).map_err(|err| Error::GlobSetTooLarge {
             field: globs_field.to_string(),
             source: err,
         })?;
 
-    wheel_writer.write_directory(target)?;
+    let mut written_directories = FxHashSet::<PathBuf>::default();
+    let target = Path::new(target);
+    let is_excluded = |path: &Path| {
+        exclude_matcher.is_some_and(|(exclude_matcher, source_tree)| {
+            if let Ok(relative) = path.strip_prefix(source_tree) {
+                exclude_matcher.is_match(relative)
+            } else {
+                true
+            }
+        })
+    };
 
     for entry in WalkDir::new(src)
-        .sort_by_file_name()
+        .sort_by(compare_build_entries)
         .into_iter()
         .filter_entry(|entry| {
             // TODO(konsti): This should be prettier.
@@ -537,7 +597,7 @@ fn wheel_subdir_from_globs(
                 .expect("walkdir starts with root");
 
             // Fast path: Don't descend into a directory that can't be included.
-            matcher.match_directory(relative)
+            matcher.match_directory(relative) && !is_excluded(entry.path())
         })
     {
         let entry = entry.map_err(|err| Error::WalkDir {
@@ -558,19 +618,26 @@ fn wheel_subdir_from_globs(
             .strip_prefix(src)
             .expect("walkdir starts with root");
 
-        if !matcher.match_path(relative) {
+        if !matcher.match_path(relative, &entry) || is_excluded(entry.path()) {
             trace!("Excluding {}: {}", globs_field, relative.user_display());
             continue;
         }
 
         error_on_venv(entry.file_name(), entry.path())?;
 
-        let license_path = Path::new(target)
-            .join(relative)
-            .portable_display()
-            .to_string();
+        if entry.file_type().is_dir() {
+            continue;
+        }
+
         debug!("Adding for {}: {}", globs_field, relative.user_display());
-        wheel_writer.write_dir_entry(&entry, &license_path)?;
+        write_directory_once(wheel_writer, &mut written_directories, target)?;
+        write_file_with_directories(
+            wheel_writer,
+            &mut written_directories,
+            target,
+            relative,
+            entry.path(),
+        )?;
     }
     Ok(())
 }
@@ -582,7 +649,7 @@ fn write_dist_info(
     writer: &mut dyn DirectoryWriter,
     pyproject_toml: &PyProjectToml,
     filename: &WheelFilename,
-    root: &Path,
+    metadata: &Metadata23,
     uv_version: &str,
 ) -> Result<String, Error> {
     let dist_info_dir = format!(
@@ -615,7 +682,6 @@ fn write_dist_info(
     }
 
     // Add `METADATA` and `METADATA.json`.
-    let metadata = pyproject_toml.to_metadata(root)?;
     writer.write_bytes(
         &format!("{dist_info_dir}/METADATA"),
         metadata.core_metadata_format().as_bytes(),
@@ -623,7 +689,7 @@ fn write_dist_info(
     if uv_preview::is_enabled(PreviewFeature::MetadataJson) {
         writer.write_bytes(
             &format!("{dist_info_dir}/METADATA.json"),
-            &serde_json::to_vec(&metadata).map_err(Error::Json)?,
+            &serde_json::to_vec(metadata).map_err(Error::Json)?,
         )?;
     }
 
@@ -674,114 +740,120 @@ impl Display for WheelInfo {
     }
 }
 
-/// Zip archive (wheel) writer.
-struct ZipDirectoryWriter<W: Write + Seek> {
-    writer: ZipWriter<W>,
-    compression: CompressionMethod,
+/// ZIP archive (wheel) writer.
+struct ZipDirectoryWriter<W> {
+    writer: ZipFileWriter<AllowStdIo<W>>,
+    compression: Compression,
     /// The entries in the `RECORD` file.
     record: Vec<RecordEntry>,
 }
 
-impl<W: Write + Seek> ZipDirectoryWriter<W> {
-    /// A wheel writer with deflate compression.
-    fn new_wheel(writer: W) -> Self {
+impl<W: Write + Seek + Unpin> ZipDirectoryWriter<W> {
+    // Include the Unix file type bits because `async_zip` writes this mode
+    // directly to the ZIP external attributes. The sync `zip` crate adds
+    // those bits internally when starting file and directory entries.
+    const REGULAR_FILE_MODE: u16 = 0o100_644;
+    const EXECUTABLE_FILE_MODE: u16 = 0o100_755;
+    const DIRECTORY_MODE: u16 = 0o040_755;
+
+    fn entry(path: &str, compression: Compression, mode: u16) -> ZipEntryBuilder {
+        ZipEntryBuilder::new(path.to_string().into(), compression).unix_permissions(mode)
+    }
+
+    fn new(file: W, compression: Compression) -> Self {
         Self {
-            writer: ZipWriter::new(writer),
-            compression: CompressionMethod::Deflated,
+            writer: ZipFileWriter::new(AllowStdIo::new(file)),
+            compression,
             record: Vec::new(),
         }
     }
 
-    /// A wheel writer with no (stored) compression.
-    ///
-    /// Since editables are temporary, we save time be skipping compression and decompression.
-    #[expect(dead_code)]
-    fn new_editable(writer: W) -> Self {
-        Self {
-            writer: ZipWriter::new(writer),
-            compression: CompressionMethod::Stored,
-            record: Vec::new(),
-        }
-    }
-
-    /// Add a file with the given name and return a writer for it.
-    fn new_writer<'slf>(
-        &'slf mut self,
-        path: &str,
-        executable_bit: bool,
-    ) -> Result<Box<dyn Write + 'slf>, Error> {
-        // Set file permissions: 644 (rw-r--r--) for regular files, 755 (rwxr-xr-x) for executables
-        let permissions = if executable_bit { 0o755 } else { 0o644 };
-        let options = zip::write::SimpleFileOptions::default()
-            .system(zip::System::Unix)
-            .unix_permissions(permissions)
-            .compression_method(self.compression);
-        self.writer.start_file(path, options)?;
-        Ok(Box::new(&mut self.writer))
-    }
-}
-
-impl<W: Write + Seek> DirectoryWriter for ZipDirectoryWriter<W> {
-    fn write_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
-        trace!("Adding {}", path);
-        // Set appropriate permissions for metadata files (644 = rw-r--r--)
-        let options = zip::write::SimpleFileOptions::default()
-            .system(zip::System::Unix)
-            .unix_permissions(0o644)
-            .compression_method(self.compression);
-        self.writer.start_file(path, options)?;
-        self.writer.write_all(bytes)?;
-
-        let hash = base64.encode(Sha256::new().chain_update(bytes).finalize());
+    fn write_bytes_with_mode(&mut self, path: &str, bytes: &[u8], mode: u16) -> Result<(), Error> {
+        let entry = Self::entry(path, self.compression, mode);
+        block_on(self.writer.write_entry_whole(entry, bytes))?;
         self.record.push(RecordEntry {
             path: path.to_string(),
-            hash,
-            size: bytes.len(),
+            hash: base64.encode(Sha256::digest(bytes)),
+            size: bytes.len() as u64,
         });
-
         Ok(())
     }
 
-    fn write_file(&mut self, path: &str, file: &Path) -> Result<(), Error> {
-        trace!("Adding {} from {}", path, file.user_display());
-        let mut reader = BufReader::new(File::open(file)?);
+    async fn write_streamed(
+        &mut self,
+        archive_path: &str,
+        source_path: &Path,
+        mode: u16,
+    ) -> Result<(), Error> {
+        let entry = Self::entry(archive_path, self.compression, mode);
+        let reader = File::open(source_path)?;
+        let mut writer = self.writer.write_entry_seekable(entry).await?;
+        let record = write_hashed(archive_path, reader, &mut writer).await?;
+        writer.close().await?;
+        self.record.push(record);
+        Ok(())
+    }
+}
+
+impl<W: Write + Seek + Unpin> DirectoryWriter for ZipDirectoryWriter<W> {
+    fn write_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
+        trace!("Adding `{}`", path);
+        // Set appropriate permissions for metadata files (644 = rw-r--r--)
+        self.write_bytes_with_mode(path, bytes, Self::REGULAR_FILE_MODE)
+    }
+
+    fn write_file(&mut self, archive_path: &str, source_path: &Path) -> Result<(), Error> {
+        trace!(
+            "Adding `{archive_path}` from `{}`",
+            source_path.user_display()
+        );
+        let metadata = source_path.metadata()?;
         // Preserve the executable bit, especially for scripts
         #[cfg(unix)]
         let executable_bit = {
             use std::os::unix::fs::PermissionsExt;
-            file.metadata()?.permissions().mode() & 0o111 != 0
+            metadata.permissions().mode() & 0o111 != 0
         };
         // Windows has no executable bit
         #[cfg(not(unix))]
         let executable_bit = false;
-        let mut writer = self.new_writer(path, executable_bit)?;
-        let record = write_hashed(path, &mut reader, &mut writer)?;
-        drop(writer);
-        self.record.push(record);
-        Ok(())
+        // Set file permissions: 644 (rw-r--r--) for regular files, 755 (rwxr-xr-x) for executables
+        let mode = if executable_bit {
+            Self::EXECUTABLE_FILE_MODE
+        } else {
+            Self::REGULAR_FILE_MODE
+        };
+
+        if metadata.len() <= WHOLE_FILE_ZIP_ENTRY_LIMIT {
+            self.write_bytes_with_mode(archive_path, &fs_err::read(source_path)?, mode)
+        } else {
+            block_on(self.write_streamed(archive_path, source_path, mode))
+        }
     }
 
     fn write_directory(&mut self, directory: &str) -> Result<(), Error> {
-        trace!("Adding directory {}", directory);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(self.compression)
-            .system(zip::System::Unix);
-        Ok(self.writer.add_directory(directory, options)?)
+        trace!("Adding directory `{}`", directory);
+        let directory = if directory.ends_with('/') {
+            directory.to_string()
+        } else {
+            format!("{directory}/")
+        };
+        let entry = Self::entry(&directory, Compression::Stored, Self::DIRECTORY_MODE);
+        block_on(self.writer.write_entry_whole(entry, &[]))?;
+        Ok(())
     }
 
     /// Write the `RECORD` file and the central directory.
     fn close(mut self, dist_info_dir: &str) -> Result<(), Error> {
         let record_path = format!("{dist_info_dir}/RECORD");
-        trace!("Adding {record_path}");
-        let record = mem::take(&mut self.record);
-        write_record(
-            &mut self.new_writer(&record_path, false)?,
-            dist_info_dir,
-            record,
-        )?;
+        trace!("Adding `{record_path}`");
+        let mut record_bytes = Vec::new();
+        write_record(&mut record_bytes, dist_info_dir, self.record)?;
+        let entry = Self::entry(&record_path, self.compression, Self::REGULAR_FILE_MODE);
+        block_on(self.writer.write_entry_whole(entry, &record_bytes))?;
 
         trace!("Adding central directory");
-        self.writer.finish()?;
+        block_on(self.writer.close())?;
         Ok(())
     }
 }
@@ -803,7 +875,7 @@ impl FilesystemWriter {
 
     /// Add a file with the given name and return a writer for it.
     fn new_writer<'slf>(&'slf mut self, path: &str) -> Result<Box<dyn Write + 'slf>, Error> {
-        trace!("Adding {}", path);
+        trace!("Adding `{}`", path);
         Ok(Box::new(File::create(self.root.join(path))?))
     }
 }
@@ -811,28 +883,27 @@ impl FilesystemWriter {
 /// File system writer.
 impl DirectoryWriter for FilesystemWriter {
     fn write_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
-        trace!("Adding {}", path);
+        trace!("Adding `{}`", path);
         let hash = base64.encode(Sha256::new().chain_update(bytes).finalize());
         self.record.push(RecordEntry {
             path: path.to_string(),
             hash,
-            size: bytes.len(),
+            size: bytes.len() as u64,
         });
 
         Ok(fs_err::write(self.root.join(path), bytes)?)
     }
     fn write_file(&mut self, path: &str, file: &Path) -> Result<(), Error> {
-        trace!("Adding {} from {}", path, file.user_display());
-        let mut reader = BufReader::new(File::open(file)?);
-        let mut writer = self.new_writer(path)?;
-        let record = write_hashed(path, &mut reader, &mut writer)?;
-        drop(writer);
+        trace!("Adding `{}` from `{}`", path, file.user_display());
+        let reader = File::open(file)?;
+        let writer = AllowStdIo::new(self.new_writer(path)?);
+        let record = block_on(write_hashed(path, reader, writer))?;
         self.record.push(record);
         Ok(())
     }
 
     fn write_directory(&mut self, directory: &str) -> Result<(), Error> {
-        trace!("Adding directory {}", directory);
+        trace!("Adding directory `{}`", directory);
         Ok(fs_err::create_dir(self.root.join(directory))?)
     }
 
@@ -852,7 +923,8 @@ impl DirectoryWriter for FilesystemWriter {
 #[cfg(test)]
 mod test {
     use super::*;
-    use insta::assert_snapshot;
+    use indoc::indoc;
+    use insta::{assert_debug_snapshot, assert_snapshot};
     use std::path::Path;
     use std::str::FromStr;
     use tempfile::TempDir;
@@ -862,6 +934,118 @@ mod test {
     use uv_pep440::Version;
     use uv_platform_tags::{AbiTag, PlatformTag};
     use walkdir::WalkDir;
+
+    #[test]
+    fn test_exclude_matcher_deduplicates() -> Result<(), Error> {
+        let matcher = build_exclude_matcher([
+            "*.pyc",
+            "/src/foo/private.txt",
+            r"/src/foo/escaped\[name\].txt",
+            "*.pyc",
+            "/src/foo/private.txt",
+        ])?;
+        assert_eq!(matcher.len(), 3);
+
+        assert!(matcher.is_match("src/foo/cache.pyc"));
+        assert!(matcher.is_match("src/foo/private.txt"));
+        assert!(matcher.is_match("src/foo/escaped[name].txt"));
+
+        assert!(!matcher.is_match("src/foo/nested/private.txt"));
+        assert!(!matcher.is_match("src/foo/escapedxnamex.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_wheel_exclude_defaults() -> Result<(), Error> {
+        let mut settings = BuildBackendSettings::default();
+        assert_eq!(build_wheel_exclude_matcher(&settings)?.len(), 3);
+
+        settings.default_excludes = false;
+        assert!(build_wheel_exclude_matcher(&settings)?.is_empty());
+
+        settings.source_exclude = vec!["*.pyc".to_string(), "*.bin".to_string()];
+        settings.wheel_exclude = vec!["*.bin".to_string(), "*.log".to_string()];
+        assert_eq!(build_wheel_exclude_matcher(&settings)?.len(), 3);
+
+        settings.default_excludes = true;
+        let matcher = build_wheel_exclude_matcher(&settings)?;
+        assert_eq!(matcher.len(), 5);
+        assert!(matcher.is_match("src/foo/data.bin"));
+        assert!(matcher.is_match("src/foo/output.log"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_source_and_wheel_excludes() -> Result<(), Error> {
+        let _preview = uv_preview::test::with_features(&[]);
+        let source = TempDir::new()?;
+        fs_err::create_dir_all(source.path().join("src/foo"))?;
+        fs_err::write(
+            source.path().join("pyproject.toml"),
+            indoc! {r#"
+                [project]
+                name = "foo"
+                version = "1.0.0"
+
+                [tool.uv.build-backend]
+                source-exclude = ["*.source", "*.source", "*.pyc"]
+                wheel-exclude = ["*.wheel", "*.source"]
+
+                [build-system]
+                requires = ["uv_build>=0.12,<0.15"]
+                build-backend = "uv_build"
+            "#},
+        )?;
+        for name in [
+            "__init__.py",
+            "keep.txt",
+            "omit.source",
+            "omit.wheel",
+            "cache.pyc",
+        ] {
+            fs_err::write(source.path().join("src/foo").join(name), "")?;
+        }
+
+        let (_, source_files) = crate::list_source_dist(source.path(), "1.0.0+test", false)?;
+        let source_names = source_files.into_iter().map(|(name, _)| name).join("\n");
+        assert_snapshot!(source_names, @"
+        foo-1.0.0/PKG-INFO
+        foo-1.0.0/pyproject.toml
+        foo-1.0.0/pyproject.toml.orig
+        foo-1.0.0/src/foo/__init__.py
+        foo-1.0.0/src/foo/keep.txt
+        foo-1.0.0/src/foo/omit.wheel
+        ");
+
+        let (_, wheel_files) = list_wheel(source.path(), "1.0.0+test", false)?;
+        let wheel_names = wheel_files.into_iter().map(|(name, _)| name).join("\n");
+        assert_snapshot!(wheel_names, @"
+        foo/__init__.py
+        foo/keep.txt
+        foo-1.0.0.dist-info/WHEEL
+        foo-1.0.0.dist-info/METADATA
+        ");
+        Ok(())
+    }
+
+    #[test]
+    fn test_wheel_exclude_error_order() {
+        let settings = BuildBackendSettings {
+            wheel_exclude: vec!["*.pyc".to_string(), "../wheel".to_string()],
+            source_exclude: vec!["../source".to_string()],
+            ..BuildBackendSettings::default()
+        };
+        let error = build_wheel_exclude_matcher(&settings).expect_err("invalid wheel exclude");
+        assert_debug_snapshot!(error, @r#"
+        PortableGlob {
+            field: "tool.uv.build-backend.*-exclude",
+            source: ParentDirectory {
+                glob: "**/../wheel",
+                pos: 3,
+            },
+        }
+        "#);
+    }
 
     #[test]
     fn test_wheel() {

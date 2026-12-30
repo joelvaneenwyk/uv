@@ -1,28 +1,30 @@
 use std::fmt::{Display, Formatter};
+use std::ops::Bound;
 
 use either::Either;
 use itertools::Itertools;
-use pubgrub::Range;
-use smallvec::SmallVec;
 use tracing::{debug, trace};
 
 use uv_configuration::IndexStrategy;
-use uv_distribution_types::{CompatibleDist, IncompatibleDist, IncompatibleSource, IndexUrl};
-use uv_distribution_types::{DistributionMetadata, IncompatibleWheel, Name, PrioritizedDist};
+use uv_distribution_types::{DistributionMetadata, IndexUrl, Name, ResolutionRecorder};
 use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_platform_tags::Tags;
 use uv_types::InstalledPackagesProvider;
 
-use crate::preferences::{Entry, PreferenceSource, Preferences};
-use crate::prerelease::{AllowPrerelease, PrereleaseStrategy};
+use crate::preferences::{PackagePreferences, PreferenceSource};
+use crate::prerelease::{PrereleaseSelection, PrereleaseStrategy};
+use crate::prioritized_distribution::{
+    CompatibleDist, IncompatibleDist, IncompatibleSource, IncompatibleWheel, PrioritizedDist,
+};
+use crate::pubgrub::Range;
 use crate::resolution_mode::ResolutionStrategy;
 use crate::version_map::{VersionMap, VersionMapDistHandle};
 use crate::{Exclusions, Manifest, Options, ResolverEnvironment};
 
 #[derive(Debug, Clone)]
-#[expect(clippy::struct_field_names)]
 pub(crate) struct CandidateSelector {
+    recorder: Option<ResolutionRecorder>,
     resolution_strategy: ResolutionStrategy,
     prerelease_strategy: PrereleaseStrategy,
     index_strategy: IndexStrategy,
@@ -36,14 +38,15 @@ impl CandidateSelector {
         env: &ResolverEnvironment,
     ) -> Self {
         Self {
+            recorder: manifest.recorder.clone(),
             resolution_strategy: ResolutionStrategy::from_mode(
                 options.resolution_mode,
                 manifest,
                 env,
                 options.dependency_mode,
             ),
-            prerelease_strategy: PrereleaseStrategy::from_mode(
-                options.prerelease_mode,
+            prerelease_strategy: PrereleaseStrategy::from_prerelease(
+                &options.prerelease,
                 manifest,
                 env,
                 options.dependency_mode,
@@ -80,15 +83,19 @@ impl CandidateSelector {
         package_name: &'a PackageName,
         range: &Range<Version>,
         version_maps: &'a [VersionMap],
-        preferences: &'a Preferences,
+        preferences: Option<&'a PackagePreferences>,
         installed_packages: &'a InstalledPackages,
         exclusions: &'a Exclusions,
         index: Option<&'a IndexUrl>,
         env: &ResolverEnvironment,
         tags: Option<&'a Tags>,
     ) -> Option<Candidate<'a>> {
+        if let Some(recorder) = &self.recorder {
+            recorder.candidate_policy(package_name);
+        }
         let reinstall = exclusions.reinstall(package_name);
         let upgrade = exclusions.upgrade(package_name);
+        let prerelease_selection = self.prerelease_strategy.selection(package_name, env);
 
         // If we have a preference (e.g., from a lockfile), search for a version matching that
         // preference.
@@ -107,6 +114,7 @@ impl CandidateSelector {
             installed_packages,
             reinstall,
             index,
+            prerelease_selection,
             env,
             tags,
         ) {
@@ -123,140 +131,70 @@ impl CandidateSelector {
         };
 
         // If we're not upgrading, we should prefer the already-installed distribution.
-        if !upgrade {
-            if let Some(installed) = installed {
-                trace!(
-                    "Using installed {} {} that satisfies {range}",
-                    installed.name, installed.version
-                );
-                return Some(installed);
-            }
+        if !upgrade && let Some(installed) = installed {
+            trace!(
+                "Using installed {} {} that satisfies {range}",
+                installed.name, installed.version
+            );
+            return Some(installed);
         }
 
         // Otherwise, find the best candidate from the version maps.
-        let compatible = self.select_no_preference(package_name, range, version_maps, env);
+        let compatible = self.select_no_preference_with(
+            package_name,
+            range,
+            version_maps,
+            prerelease_selection,
+            env,
+        );
 
         // Cross-reference against the already-installed distribution.
         //
         // If the already-installed version is _more_ compatible than the best candidate
         // from the version maps, use the installed version.
-        if let Some(installed) = installed {
-            if compatible.as_ref().is_none_or(|compatible| {
+        if let Some(installed) = installed
+            && compatible.as_ref().is_none_or(|compatible| {
                 let highest = self.use_highest_version(package_name, env);
                 if highest {
                     installed.version() >= compatible.version()
                 } else {
                     installed.version() <= compatible.version()
                 }
-            }) {
-                trace!(
-                    "Using installed {} {} that satisfies {range}",
-                    installed.name, installed.version
-                );
-                return Some(installed);
-            }
+            })
+        {
+            trace!(
+                "Using installed {} {} that satisfies {range}",
+                installed.name, installed.version
+            );
+            return Some(installed);
         }
 
         compatible
     }
 
-    /// If the package has a preference, an existing version from an existing lockfile or a version
-    /// from a sibling fork, and the preference satisfies the current range, use that.
+    /// Return the first preferred version we can use for this package.
     ///
-    /// We try to find a resolution that, depending on the input, does not diverge from the
-    /// lockfile or matches a sibling fork. We try an exact match for the current markers (fork
-    /// or specific) first, to ensure stability with repeated locking. If that doesn't work, we
-    /// fall back to preferences that don't match in hopes of still resolving different forks into
-    /// the same version; A solution with less different versions is more desirable than one where
-    /// we may have more recent version in some cases, but overall more versions.
+    /// To keep repeated locks stable, [`PackagePreferences::ranked`] tries pins whose markers overlap
+    /// the current fork first. If none work, reusing a pin from another fork can reduce the
+    /// number of distinct versions in the lockfile.
     fn get_preferred<'a, InstalledPackages: InstalledPackagesProvider>(
         &'a self,
         package_name: &'a PackageName,
         range: &Range<Version>,
         version_maps: &'a [VersionMap],
-        preferences: &'a Preferences,
+        preferences: Option<&'a PackagePreferences>,
         installed_packages: &'a InstalledPackages,
         reinstall: bool,
         index: Option<&'a IndexUrl>,
+        prerelease_selection: PrereleaseSelection,
         env: &ResolverEnvironment,
         tags: Option<&'a Tags>,
     ) -> Option<Candidate<'a>> {
-        let preferences = preferences.get(package_name);
+        let preferences = preferences?.ranked(range, index, env, || {
+            self.use_highest_version(package_name, env)
+        });
 
-        // If there are multiple preferences for the same package, we need to sort them by priority.
-        let preferences = match preferences {
-            [] => return None,
-            [entry] => {
-                // Filter out preferences that map to a conflicting index.
-                if index.is_some_and(|index| !entry.index().matches(index)) {
-                    return None;
-                }
-                Either::Left(std::iter::once((entry.pin().version(), entry.source())))
-            }
-            [..] => {
-                type Entries<'a> = SmallVec<[&'a Entry; 3]>;
-
-                let mut preferences = preferences.iter().collect::<Entries>();
-
-                // Filter out preferences that map to a conflicting index.
-                preferences.retain(|entry| index.is_none_or(|index| entry.index().matches(index)));
-
-                // Sort the preferences by priority.
-                let highest = self.use_highest_version(package_name, env);
-                preferences.sort_by_key(|entry| {
-                    let marker = entry.marker();
-
-                    // Prefer preferences that match the current environment.
-                    let matches_env = env.included_by_marker(marker.pep508());
-
-                    // Prefer the latest (or earliest) version.
-                    let version = if highest {
-                        Either::Left(entry.pin().version())
-                    } else {
-                        Either::Right(std::cmp::Reverse(entry.pin().version()))
-                    };
-
-                    std::cmp::Reverse((matches_env, version))
-                });
-
-                Either::Right(
-                    preferences
-                        .into_iter()
-                        .map(|entry| (entry.pin().version(), entry.source())),
-                )
-            }
-        };
-
-        self.get_preferred_from_iter(
-            preferences,
-            package_name,
-            range,
-            version_maps,
-            installed_packages,
-            reinstall,
-            env,
-            tags,
-        )
-    }
-
-    /// Return the first preference that satisfies the current range and is allowed.
-    fn get_preferred_from_iter<'a, InstalledPackages: InstalledPackagesProvider>(
-        &'a self,
-        preferences: impl Iterator<Item = (&'a Version, PreferenceSource)>,
-        package_name: &'a PackageName,
-        range: &Range<Version>,
-        version_maps: &'a [VersionMap],
-        installed_packages: &'a InstalledPackages,
-        reinstall: bool,
-        env: &ResolverEnvironment,
-        tags: Option<&Tags>,
-    ) -> Option<Candidate<'a>> {
         for (version, source) in preferences {
-            // Respect the version range for this requirement.
-            if !range.contains(version) {
-                continue;
-            }
-
             // Check for a locally installed distribution that matches the preferred version, unless
             // we have to reinstall, in which case we can't reuse an already-installed distribution.
             if !reinstall {
@@ -266,7 +204,7 @@ impl CandidateSelector {
                     [dist] => {
                         if dist.version() == version {
                             debug!(
-                                "Found installed version of {dist} that satisfies preference in {range}"
+                                "Found installed version of `{dist}` that satisfies preference in {range}"
                             );
 
                             // Verify that the installed distribution is compatible with the environment.
@@ -276,7 +214,7 @@ impl CandidateSelector {
                                 };
                                 !wheel_tags.is_compatible(tags)
                             }) {
-                                debug!("Platform tags mismatch for installed {dist}");
+                                debug!("Platform tags mismatch for installed `{dist}`");
                                 continue;
                             }
 
@@ -302,12 +240,12 @@ impl CandidateSelector {
 
             // Respect the pre-release strategy for this fork.
             if version.any_prerelease() {
-                let allow = match self.prerelease_strategy.allows(package_name, env) {
-                    AllowPrerelease::Yes => true,
-                    AllowPrerelease::No => false,
+                let allow = match prerelease_selection {
+                    PrereleaseSelection::Allow => true,
+                    PrereleaseSelection::Disallow => false,
                     // If the pre-release was provided via an existing file, rather than from the
                     // current solve, accept it unless pre-releases are completely banned.
-                    AllowPrerelease::IfNecessary => match source {
+                    PrereleaseSelection::PreferStable => match source {
                         PreferenceSource::Resolver => false,
                         PreferenceSource::Lock
                         | PreferenceSource::Environment
@@ -388,7 +326,7 @@ impl CandidateSelector {
                     };
                     !wheel_tags.is_compatible(tags)
                 }) {
-                    debug!("Platform tags mismatch for installed {dist}");
+                    debug!("Platform tags mismatch for installed `{dist}`");
                     return None;
                 }
 
@@ -419,18 +357,94 @@ impl CandidateSelector {
         version_maps: &'a [VersionMap],
         env: &ResolverEnvironment,
     ) -> Option<Candidate<'a>> {
+        self.select_no_preference_with(
+            package_name,
+            range,
+            version_maps,
+            self.prerelease_strategy.selection(package_name, env),
+            env,
+        )
+    }
+
+    fn select_no_preference_with<'a>(
+        &'a self,
+        package_name: &'a PackageName,
+        range: &Range<Version>,
+        version_maps: &'a [VersionMap],
+        prerelease_selection: PrereleaseSelection,
+        env: &ResolverEnvironment,
+    ) -> Option<Candidate<'a>> {
+        match prerelease_selection {
+            PrereleaseSelection::Allow => self.select_no_preference_from(
+                package_name,
+                range,
+                version_maps,
+                PrereleaseCandidates::All,
+                env,
+            ),
+            PrereleaseSelection::Disallow => self.select_no_preference_from(
+                package_name,
+                range,
+                version_maps,
+                PrereleaseCandidates::Stable,
+                env,
+            ),
+            PrereleaseSelection::PreferStable
+                if self.index_strategy == IndexStrategy::UnsafeFirstMatch =>
+            {
+                version_maps.iter().find_map(|version_map| {
+                    let version_maps = std::slice::from_ref(version_map);
+                    self.select_no_preference_from(
+                        package_name,
+                        range,
+                        version_maps,
+                        PrereleaseCandidates::Stable,
+                        env,
+                    )
+                    .or_else(|| {
+                        self.select_no_preference_from(
+                            package_name,
+                            range,
+                            version_maps,
+                            PrereleaseCandidates::Prerelease,
+                            env,
+                        )
+                    })
+                })
+            }
+            PrereleaseSelection::PreferStable => self
+                .select_no_preference_from(
+                    package_name,
+                    range,
+                    version_maps,
+                    PrereleaseCandidates::Stable,
+                    env,
+                )
+                .or_else(|| {
+                    self.select_no_preference_from(
+                        package_name,
+                        range,
+                        version_maps,
+                        PrereleaseCandidates::Prerelease,
+                        env,
+                    )
+                }),
+        }
+    }
+
+    fn select_no_preference_from<'a>(
+        &'a self,
+        package_name: &'a PackageName,
+        range: &Range<Version>,
+        version_maps: &'a [VersionMap],
+        prerelease_candidates: PrereleaseCandidates,
+        env: &ResolverEnvironment,
+    ) -> Option<Candidate<'a>> {
         trace!(
             "Selecting candidate for {package_name} with range {range} with {} remote versions",
             version_maps.iter().map(VersionMap::len).sum::<usize>(),
         );
         let highest = self.use_highest_version(package_name, env);
-
-        let allow_prerelease = match self.prerelease_strategy.allows(package_name, env) {
-            AllowPrerelease::Yes => true,
-            AllowPrerelease::No => false,
-            // Allow pre-releases if there are no stable versions available.
-            AllowPrerelease::IfNecessary => !version_maps.iter().any(VersionMap::stable),
-        };
 
         if self.index_strategy == IndexStrategy::UnsafeBestMatch {
             if highest {
@@ -440,7 +454,7 @@ impl CandidateSelector {
                         .enumerate()
                         .map(|(map_index, version_map)| {
                             version_map
-                                .iter(range)
+                                .iter_included(range)
                                 .rev()
                                 .map(move |item| (map_index, item))
                         })
@@ -456,7 +470,8 @@ impl CandidateSelector {
                         .map(|(_, item)| item),
                     package_name,
                     range,
-                    allow_prerelease,
+                    prerelease_candidates,
+                    highest,
                 )
             } else {
                 Self::select_candidate(
@@ -464,7 +479,9 @@ impl CandidateSelector {
                         .iter()
                         .enumerate()
                         .map(|(map_index, version_map)| {
-                            version_map.iter(range).map(move |item| (map_index, item))
+                            version_map
+                                .iter_included(range)
+                                .map(move |item| (map_index, item))
                         })
                         .kmerge_by(
                             |(index1, (version1, _)), (index2, (version2, _))| match version1
@@ -478,26 +495,29 @@ impl CandidateSelector {
                         .map(|(_, item)| item),
                     package_name,
                     range,
-                    allow_prerelease,
+                    prerelease_candidates,
+                    highest,
                 )
             }
         } else {
             if highest {
                 version_maps.iter().find_map(|version_map| {
                     Self::select_candidate(
-                        version_map.iter(range).rev(),
+                        version_map.iter_included(range).rev(),
                         package_name,
                         range,
-                        allow_prerelease,
+                        prerelease_candidates,
+                        highest,
                     )
                 })
             } else {
                 version_maps.iter().find_map(|version_map| {
                     Self::select_candidate(
-                        version_map.iter(range),
+                        version_map.iter_included(range),
                         package_name,
                         range,
-                        allow_prerelease,
+                        prerelease_candidates,
+                        highest,
                     )
                 })
             }
@@ -526,12 +546,26 @@ impl CandidateSelector {
     /// The returned [`Candidate`] _may not_ be compatible with the current platform; in such
     /// cases, the resolver is responsible for tracking the incompatibility and re-running the
     /// selection process with additional constraints.
+    ///
+    /// `versions` must be ordered from highest to lowest when `highest` is `true`, and from lowest
+    /// to highest otherwise.
     fn select_candidate<'a>(
         versions: impl Iterator<Item = (&'a Version, VersionMapDistHandle<'a>)>,
         package_name: &'a PackageName,
         range: &Range<Version>,
-        allow_prerelease: bool,
+        prerelease_candidates: PrereleaseCandidates,
+        highest: bool,
     ) -> Option<Candidate<'a>> {
+        let segments = range.iter();
+        let segments = if highest {
+            Either::Left(segments.rev())
+        } else {
+            Either::Right(segments)
+        };
+        let Some(mut cursor) = RangeCursor::new(segments, highest) else {
+            trace!("Exhausted all candidates for package {package_name} with empty range");
+            return None;
+        };
         let mut steps = 0usize;
         let mut incompatible: Option<Candidate> = None;
         for (version, maybe_dist) in versions {
@@ -549,10 +583,14 @@ impl CandidateSelector {
             }
 
             let candidate = {
-                if version.any_prerelease() && !allow_prerelease {
+                if match prerelease_candidates {
+                    PrereleaseCandidates::All => false,
+                    PrereleaseCandidates::Stable => version.any_prerelease(),
+                    PrereleaseCandidates::Prerelease => !version.any_prerelease(),
+                } {
                     continue;
                 }
-                if !range.contains(version) {
+                if !cursor.contains(version) {
                     continue;
                 }
                 let Some(dist) = maybe_dist.prioritized_dist() else {
@@ -629,6 +667,134 @@ impl CandidateSelector {
     }
 }
 
+/// Tracks membership in a range while visiting versions monotonically.
+///
+/// Unlike [`Range::contains`], which searches the segments for every version, the cursor visits
+/// each segment at most once.
+struct RangeCursor<'a, Segments> {
+    current: (Bound<&'a Version>, Bound<&'a Version>),
+    segments: Segments,
+    highest: bool,
+}
+
+impl<'a, Segments> RangeCursor<'a, Segments>
+where
+    Segments: Iterator<Item = (Bound<&'a Version>, Bound<&'a Version>)>,
+{
+    /// Create a cursor over segments ordered in the same direction as the visited versions.
+    fn new(mut segments: Segments, highest: bool) -> Option<Self> {
+        Some(Self {
+            current: segments.next()?,
+            segments,
+            highest,
+        })
+    }
+
+    /// Return whether `version` is in the range, advancing past segments that cannot contain any
+    /// subsequently visited versions.
+    fn contains(&mut self, version: &Version) -> bool {
+        if self.highest {
+            loop {
+                let (start, end) = self.current;
+                if is_before(version, start) {
+                    let Some(current) = self.segments.next() else {
+                        return false;
+                    };
+                    self.current = current;
+                } else {
+                    return !is_after(version, end);
+                }
+            }
+        }
+        loop {
+            let (start, end) = self.current;
+            if is_after(version, end) {
+                let Some(current) = self.segments.next() else {
+                    return false;
+                };
+                self.current = current;
+            } else {
+                return !is_before(version, start);
+            }
+        }
+    }
+}
+
+fn is_before(version: &Version, bound: Bound<&Version>) -> bool {
+    match bound {
+        Bound::Included(start) => version < start,
+        Bound::Excluded(start) => version <= start,
+        Bound::Unbounded => false,
+    }
+}
+
+fn is_after(version: &Version, bound: Bound<&Version>) -> bool {
+    match bound {
+        Bound::Included(end) => version > end,
+        Bound::Excluded(end) => version >= end,
+        Bound::Unbounded => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(value: &str) -> Version {
+        value.parse().expect("valid test version")
+    }
+
+    fn assert_range_cursor(highest: bool, values: &[&str]) {
+        let range = [
+            (Bound::Unbounded, Bound::Excluded(version("2"))),
+            (Bound::Included(version("3")), Bound::Included(version("4"))),
+            (Bound::Excluded(version("5")), Bound::Unbounded),
+        ]
+        .into_iter()
+        .collect::<Range<_>>();
+        let segments = if highest {
+            Either::Left(range.iter().rev())
+        } else {
+            Either::Right(range.iter())
+        };
+        let mut cursor = RangeCursor::new(segments, highest).expect("test range is not empty");
+
+        for value in values {
+            let version = version(value);
+            assert_eq!(
+                cursor.contains(&version),
+                range.contains(&version),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_cursor_ascending() {
+        assert_range_cursor(false, &["1", "2", "2.5", "3", "4", "5", "6"]);
+    }
+
+    #[test]
+    fn range_cursor_descending() {
+        assert_range_cursor(true, &["6", "5", "4", "3", "2.5", "2", "1"]);
+    }
+}
+
+/// Controls which release classes are visible during one candidate-selection pass.
+///
+/// Stable-first selection uses separate [`Self::Stable`] and [`Self::Prerelease`] passes so that
+/// an incompatible stable candidate does not prevent falling back to a pre-release. For
+/// [`IndexStrategy::UnsafeFirstMatch`], these passes are applied to each index in turn.
+#[derive(Debug, Clone, Copy)]
+enum PrereleaseCandidates {
+    /// Consider versions with or without a pre-release component.
+    All,
+    /// Consider only versions without a pre-release component.
+    Stable,
+    /// Consider only versions with a pre-release component.
+    Prerelease,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum CandidateDist<'a> {
     Compatible(CompatibleDist<'a>),
@@ -640,9 +806,9 @@ pub(crate) enum CandidateDist<'a> {
     },
 }
 
-impl CandidateDist<'_> {
+impl<'a> CandidateDist<'a> {
     /// For an installable dist, return the prioritized distribution.
-    fn prioritized(&self) -> Option<&PrioritizedDist> {
+    fn prioritized(&self) -> Option<&'a PrioritizedDist> {
         match self {
             Self::Compatible(dist) => dist.prioritized(),
             Self::Incompatible {
@@ -726,6 +892,14 @@ impl<'a> Candidate<'a> {
         }
     }
 
+    /// Reevaluate this version with variant compatibility taken into account.
+    pub(crate) fn with_prioritized_dist(self, prioritized: &'a PrioritizedDist) -> Self {
+        Self {
+            dist: CandidateDist::from(prioritized),
+            ..self
+        }
+    }
+
     /// Return the name of the package.
     pub(crate) fn name(&self) -> &PackageName {
         self.name
@@ -756,7 +930,7 @@ impl<'a> Candidate<'a> {
     }
 
     /// Return the prioritized distribution for the candidate.
-    pub(crate) fn prioritized(&self) -> Option<&PrioritizedDist> {
+    pub(crate) fn prioritized(&self) -> Option<&'a PrioritizedDist> {
         self.dist.prioritized()
     }
 }

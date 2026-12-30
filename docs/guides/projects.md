@@ -26,20 +26,24 @@ $ cd hello-world
 $ uv init
 ```
 
-uv will create the following files:
+uv will create the following files and directories:
 
 ```text
+├── .git/
 ├── .gitignore
 ├── .python-version
+├── pyproject.toml
 ├── README.md
-├── main.py
-└── pyproject.toml
+└── src
+    └── hello_world
+        └── __init__.py
 ```
 
-The `main.py` file contains a simple "Hello world" program. Try it out with `uv run`:
+The `pyproject.toml` defines a `hello-world` entrypoint referring to a simple "Hello world" program
+in `__init__.py`. Try it out with `uv run`:
 
 ```console
-$ uv run main.py
+$ uv run hello-world
 Hello from hello-world!
 ```
 
@@ -54,13 +58,17 @@ A complete listing would look like:
 
 ```text
 .
-├── .venv
-│   ├── bin
-│   ├── lib
-│   └── pyvenv.cfg
+├── .git/
+├── .venv/
+│   ├── bin
+│   ├── lib
+│   └── pyvenv.cfg
+├── .gitignore
 ├── .python-version
 ├── README.md
-├── main.py
+├── src
+│   └── hello_world
+│       └── __init__.py
 ├── pyproject.toml
 └── uv.lock
 ```
@@ -75,7 +83,18 @@ name = "hello-world"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
+authors = [
+  { name = "ferris", email = "ferris@example.org" }
+]
+requires-python = ">=3.14"
 dependencies = []
+
+[project.scripts]
+hello-world = "hello_world:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15"]
+build-backend = "uv_build"
 ```
 
 You'll use this file to specify dependencies, as well as details about the project such as its
@@ -84,7 +103,8 @@ description or license. You can edit this file manually, or use commands like `u
 
 !!! tip
 
-    See the official [`pyproject.toml` guide](https://packaging.python.org/en/latest/guides/writing-pyproject-toml/)
+    See the official
+    [`pyproject.toml` guide](https://packaging.python.org/en/latest/guides/writing-pyproject-toml/)
     for more details on getting started with the `pyproject.toml` format.
 
 You'll also use this file to specify uv [configuration options](../concepts/configuration-files.md)
@@ -203,8 +223,9 @@ environment with all required dependencies at their locked versions.
 
 !!! note
 
-    `uv run` does not remove extraneous packages (those not in the lockfile) from the environment
-    by default. See [handling of extraneous packages](../concepts/projects/sync.md#handling-of-extraneous-packages)
+    `uv run` does not remove extraneous packages (those not in the lockfile) from the environment by
+    default. See
+    [handling of extraneous packages](../concepts/projects/sync.md#handling-of-extraneous-packages)
     for details.
 
 For example, to use `flask`:
@@ -250,7 +271,8 @@ executing a command:
 
 !!! note
 
-    The virtual environment must be active to run scripts and commands in the project without `uv run`. Virtual environment activation differs per shell and platform.
+    The virtual environment must be active to run scripts and commands in the project without
+    `uv run`. Virtual environment activation differs per shell and platform.
 
 See the documentation on [running commands and scripts](../concepts/projects/run.md) in projects for
 more details.
@@ -266,8 +288,8 @@ artifacts in a `dist/` subdirectory:
 ```console
 $ uv build
 $ ls dist/
-hello-world-0.1.0-py3-none-any.whl
-hello-world-0.1.0.tar.gz
+hello_world-0.1.0-py3-none-any.whl
+hello_world-0.1.0.tar.gz
 ```
 
 See the documentation on [building projects](../concepts/projects/build.md) for more details.

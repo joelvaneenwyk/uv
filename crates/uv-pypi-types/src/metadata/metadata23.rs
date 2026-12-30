@@ -1,4 +1,5 @@
 //! Vendored from <https://github.com/PyO3/python-pkginfo-rs>
+use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::fmt::Write;
 use std::str;
@@ -9,13 +10,13 @@ use indexmap::IndexMap;
 use crate::MetadataError;
 use crate::metadata::Headers;
 
-/// Code Metadata 2.3 as specified in
+/// Core Metadata 2.x as specified in
 /// <https://packaging.python.org/specifications/core-metadata/>.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Metadata23 {
-    /// Version of the file format; legal values are `1.0`, `1.1`, `1.2`, `2.1`, `2.2`, `2.3` and
-    /// `2.4`.
+    /// Version of the file format; legal values are `1.0`, `1.1`, `1.2`, `2.1`, `2.2`, `2.3`,
+    /// `2.4`, and `2.5`.
     pub metadata_version: String,
     /// The name of the distribution.
     pub name: String,
@@ -61,7 +62,7 @@ pub struct Metadata23 {
     /// it should be omitted if it is identical to `author`.
     pub maintainer: Option<String>,
     /// A string containing the maintainer's e-mail address.
-    /// It can contain a name and e-mail address in the legal forms for a RFC-822 `From:` header.
+    /// It can contain a name and e-mail address in the legal forms for an RFC-822 `From:` header.
     ///
     /// Note that this field is intended for use when a project is being maintained by someone other
     /// than the original author: it should be omitted if it is identical to `author_email`.
@@ -102,6 +103,14 @@ pub struct Metadata23 {
     /// May be used to make a dependency conditional on whether the optional feature has been
     /// requested.
     pub provides_extra: Vec<String>,
+    /// Import names exclusively provided by the project.
+    ///
+    /// Introduced by PEP 794, requires metadata version 2.5.
+    pub import_names: Vec<String>,
+    /// Import namespaces provided by the project.
+    ///
+    /// Introduced by PEP 794, requires metadata version 2.5.
+    pub import_namespaces: Vec<String>,
     /// A string containing the name of another core metadata field.
     pub dynamic: Vec<String>,
 }
@@ -109,50 +118,55 @@ pub struct Metadata23 {
 impl Metadata23 {
     /// Parse distribution metadata from metadata `MetadataError`
     pub fn parse(content: &[u8]) -> Result<Self, MetadataError> {
-        let headers = Headers::parse(content)?;
+        let headers = Headers::parse(content);
 
         let metadata_version = headers
-            .get_first_value("Metadata-Version")
+            .get_first_value("Metadata-Version")?
             .ok_or(MetadataError::FieldNotFound("Metadata-Version"))?;
         let name = headers
-            .get_first_value("Name")
+            .get_first_value("Name")?
             .ok_or(MetadataError::FieldNotFound("Name"))?;
         let version = headers
-            .get_first_value("Version")
+            .get_first_value("Version")?
             .ok_or(MetadataError::FieldNotFound("Version"))?;
-        let platforms = headers.get_all_values("Platform").collect();
-        let supported_platforms = headers.get_all_values("Supported-Platform").collect();
-        let summary = headers.get_first_value("Summary");
-        let body = str::from_utf8(&content[headers.body_start..])
-            .map_err(MetadataError::DescriptionEncoding)?;
+        let platforms = headers.get_all_values("Platform")?.collect();
+        let supported_platforms = headers.get_all_values("Supported-Platform")?.collect();
+        let summary = headers.get_first_value("Summary")?;
+        let body =
+            str::from_utf8(headers.message.body()).map_err(MetadataError::DescriptionEncoding)?;
         let description = if body.trim().is_empty() {
-            headers.get_first_value("Description")
+            headers.get_first_value("Description")?
         } else {
             Some(body.to_string())
         };
         let keywords = headers
-            .get_first_value("Keywords")
+            .get_first_value("Keywords")?
             .as_deref()
             .map(Keywords::from_metadata);
-        let home_page = headers.get_first_value("Home-Page");
-        let download_url = headers.get_first_value("Download-URL");
-        let author = headers.get_first_value("Author");
-        let author_email = headers.get_first_value("Author-email");
-        let license = headers.get_first_value("License");
-        let license_expression = headers.get_first_value("License-Expression");
-        let license_files = headers.get_all_values("License-File").collect();
-        let classifiers = headers.get_all_values("Classifier").collect();
-        let requires_dist = headers.get_all_values("Requires-Dist").collect();
-        let provides_dist = headers.get_all_values("Provides-Dist").collect();
-        let obsoletes_dist = headers.get_all_values("Obsoletes-Dist").collect();
-        let maintainer = headers.get_first_value("Maintainer");
-        let maintainer_email = headers.get_first_value("Maintainer-email");
-        let requires_python = headers.get_first_value("Requires-Python");
-        let requires_external = headers.get_all_values("Requires-External").collect();
-        let project_urls = ProjectUrls::from_iter_str(headers.get_all_values("Project-URL"));
-        let provides_extra = headers.get_all_values("Provides-Extra").collect();
-        let description_content_type = headers.get_first_value("Description-Content-Type");
-        let dynamic = headers.get_all_values("Dynamic").collect();
+        let home_page = headers.get_first_value("Home-Page")?;
+        let download_url = headers.get_first_value("Download-URL")?;
+        let author = headers.get_first_value("Author")?;
+        let author_email = headers.get_first_value("Author-email")?;
+        let license = headers.get_first_value("License")?;
+        let license_expression = headers.get_first_value("License-Expression")?;
+        let license_files = headers.get_all_values("License-File")?.collect();
+        let classifiers = headers.get_all_values("Classifier")?.collect();
+        let requires_dist = headers.get_all_values("Requires-Dist")?.collect();
+        let provides_dist = headers.get_all_values("Provides-Dist")?.collect();
+        let obsoletes_dist = headers.get_all_values("Obsoletes-Dist")?.collect();
+        let maintainer = headers.get_first_value("Maintainer")?;
+        let maintainer_email = headers.get_first_value("Maintainer-email")?;
+        let requires_python = headers.get_first_value("Requires-Python")?;
+        let requires_external = headers.get_all_values("Requires-External")?.collect();
+        let project_urls = ProjectUrls::from_iter_str(headers.get_all_values("Project-URL")?);
+        let provides_extra = headers.get_all_values("Provides-Extra")?.collect();
+        let import_names: Vec<String> = headers.get_all_values("Import-Name")?.collect();
+        let import_namespaces: Vec<String> = headers.get_all_values("Import-Namespace")?.collect();
+        // PEP 794 requires rejecting modules that are used both in import names and import
+        // namespaces. (Nesting is allowed, only exact matches are forbidden.)
+        validate_import_name_overlap(&import_names, &import_namespaces)?;
+        let description_content_type = headers.get_first_value("Description-Content-Type")?;
+        let dynamic = headers.get_all_values("Dynamic")?.collect();
         Ok(Self {
             metadata_version,
             name,
@@ -180,6 +194,8 @@ impl Metadata23 {
             requires_external,
             project_urls,
             provides_extra,
+            import_names,
+            import_namespaces,
             dynamic,
         })
     }
@@ -213,7 +229,9 @@ impl Metadata23 {
                 let _ = writeln!(writer, "{key}: ");
             }
             for line in lines {
-                // Python implementations vary
+                // Python implementations differ in how they indent continuation lines.
+                // Align ours with the first line's value by counting the colon and space
+                // after the key.
                 // https://github.com/pypa/pyproject-metadata/pull/150/files#diff-7d938dbc255a08c2cfab1b4f1f8d1f6519c9312dd0a39d7793fa778474f1fbd1L135-R141
                 let _ = writeln!(writer, "{}{}", " ".repeat(key.len() + 2), line);
             }
@@ -274,6 +292,8 @@ impl Metadata23 {
         write_all(&mut writer, "Requires-External", &self.requires_external);
         write_all(&mut writer, "Project-URL", self.project_urls.to_vec_str());
         write_all(&mut writer, "Provides-Extra", &self.provides_extra);
+        write_all(&mut writer, "Import-Name", &self.import_names);
+        write_all(&mut writer, "Import-Namespace", &self.import_namespaces);
         write_opt_str(
             &mut writer,
             "Description-Content-Type",
@@ -287,6 +307,31 @@ impl Metadata23 {
         }
         writer
     }
+}
+
+fn import_name_base(value: &str) -> &str {
+    match value.split_once(';') {
+        Some((base, _suffix)) => base.trim_end(),
+        None => value,
+    }
+}
+
+fn validate_import_name_overlap(
+    import_names: &[String],
+    import_namespaces: &[String],
+) -> Result<(), MetadataError> {
+    let import_name_set: BTreeSet<_> = import_names
+        .iter()
+        .map(|import_name| import_name_base(import_name))
+        .collect();
+    if let Some(overlap) = import_namespaces
+        .iter()
+        .map(|import_namespace| import_name_base(import_namespace))
+        .find(|import_namespace| import_name_set.contains(import_namespace))
+    {
+        return Err(MetadataError::DuplicateImportName(overlap.to_string()));
+    }
+    Ok(())
 }
 
 impl FromStr for Metadata23 {
@@ -307,7 +352,7 @@ impl Keywords {
     }
 
     /// Read the `METADATA` format.
-    pub fn from_metadata(keywords: &str) -> Self {
+    fn from_metadata(keywords: &str) -> Self {
         Self(keywords.split(',').map(ToString::to_string).collect())
     }
 
@@ -336,7 +381,7 @@ impl ProjectUrls {
     }
 
     /// Read the `METADATA` format.
-    pub fn from_iter_str(project_urls: impl IntoIterator<Item = String>) -> Self {
+    fn from_iter_str(project_urls: impl IntoIterator<Item = String>) -> Self {
         Self(
             project_urls
                 .into_iter()
@@ -361,6 +406,11 @@ impl ProjectUrls {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
+    use indoc::indoc;
+    use insta::assert_snapshot;
+
     use super::*;
     use crate::MetadataError;
 
@@ -368,29 +418,99 @@ mod tests {
     fn test_parse_from_str() {
         let s = "Metadata-Version: 1.0";
         let meta: Result<Metadata23, MetadataError> = s.parse();
-        assert!(matches!(meta, Err(MetadataError::FieldNotFound("Name"))));
+        assert_matches!(meta, Err(MetadataError::FieldNotFound("Name")));
 
-        let s = "Metadata-Version: 1.0\nName: asdf";
+        let s = indoc! {"
+            Metadata-Version: 1.0
+            Name: asdf
+        "};
         let meta = Metadata23::parse(s.as_bytes());
-        assert!(matches!(meta, Err(MetadataError::FieldNotFound("Version"))));
+        assert_matches!(meta, Err(MetadataError::FieldNotFound("Version")));
 
-        let s = "Metadata-Version: 1.0\nName: asdf\nVersion: 1.0";
+        let s = indoc! {"
+            Metadata-Version: 1.0
+            Name: asdf
+            Version: 1.0
+        "};
         let meta = Metadata23::parse(s.as_bytes()).unwrap();
         assert_eq!(meta.metadata_version, "1.0");
         assert_eq!(meta.name, "asdf");
         assert_eq!(meta.version, "1.0");
 
-        let s = "Metadata-Version: 1.0\nName: asdf\nVersion: 1.0\nDescription: a Python package";
+        let s = indoc! {"
+            Metadata-Version: 1.0
+            Name: asdf
+            Version: 1.0
+            Description: a Python package"
+        };
         let meta: Metadata23 = s.parse().unwrap();
         assert_eq!(meta.description.as_deref(), Some("a Python package"));
 
-        let s = "Metadata-Version: 1.0\nName: asdf\nVersion: 1.0\n\na Python package";
+        let s = indoc! {"
+            Metadata-Version: 1.0
+            Name: asdf
+            Version: 1.0
+
+            a Python package"
+        };
         let meta: Metadata23 = s.parse().unwrap();
         assert_eq!(meta.description.as_deref(), Some("a Python package"));
 
-        let s = "Metadata-Version: 1.0\nName: asdf\nVersion: 1.0\nAuthor: 中文\n\n一个 Python 包";
+        let s = indoc! {"
+            Metadata-Version: 1.0
+            Name: asdf
+            Version: 1.0
+            Author: 中文
+
+            一个 Python 包"
+        };
         let meta: Metadata23 = s.parse().unwrap();
         assert_eq!(meta.author.as_deref(), Some("中文"));
         assert_eq!(meta.description.as_deref(), Some("一个 Python 包"));
+    }
+
+    #[test]
+    fn import_name_round_trip() {
+        let metadata = Metadata23 {
+            metadata_version: "2.5".to_string(),
+            name: "pkg".to_string(),
+            version: "1.0".to_string(),
+            import_names: vec!["spam.foo".to_string(), "spam.eggs; private".to_string()],
+            import_namespaces: vec!["spam".to_string(), "zope".to_string()],
+            ..Default::default()
+        };
+
+        let formatted = metadata.core_metadata_format();
+        assert_eq!(
+            formatted,
+            indoc! {"
+                Metadata-Version: 2.5
+                Name: pkg
+                Version: 1.0
+                Import-Name: spam.foo
+                Import-Name: spam.eggs; private
+                Import-Namespace: spam
+                Import-Namespace: zope
+            "}
+        );
+
+        let parsed: Metadata23 = formatted.parse().unwrap();
+        assert_eq!(parsed.import_names, metadata.import_names);
+        assert_eq!(parsed.import_namespaces, metadata.import_namespaces);
+    }
+
+    #[test]
+    fn import_name_overlap() {
+        let metadata = indoc! {"
+            Metadata-Version: 2.5
+            Name: pkg
+            Version: 1.0
+            Import-Name: spam ; private
+            Import-Namespace: spam
+        "};
+        assert_snapshot!(
+            Metadata23::parse(metadata.as_bytes()).unwrap_err(),
+            @"`Import-Name` and `Import-Namespace` must not both contain `spam`"
+        );
     }
 }

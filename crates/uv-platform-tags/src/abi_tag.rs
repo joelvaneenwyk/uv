@@ -1,6 +1,9 @@
+use std::borrow::Cow;
 use std::fmt::{Display, Formatter, Write};
 use std::ops::{Deref, DerefMut};
 use std::str::FromStr;
+
+use uv_macros::DebugNoInline;
 
 #[derive(
     Default,
@@ -74,7 +77,7 @@ impl Display for CPythonAbiVariants {
 }
 
 impl CPythonAbiVariants {
-    pub fn from_char(suffix: char) -> Option<Self> {
+    fn from_char(suffix: char) -> Option<Self> {
         match suffix {
             't' => Some(Self::Freethreading),
             'u' => Some(Self::WideUnicode),
@@ -108,6 +111,8 @@ pub enum AbiTag {
     None,
     /// Ex) `abi3`
     Abi3,
+    /// Ex) `abi3t`
+    Abi3T,
     /// Ex) `cp39m`, `cp310t`
     CPython {
         python_version: (u8, u8),
@@ -128,11 +133,17 @@ pub enum AbiTag {
 }
 
 impl AbiTag {
+    /// Return `true` if this is one of the stable ABI tags.
+    pub fn is_stable_abi(self) -> bool {
+        matches!(self, Self::Abi3 | Self::Abi3T)
+    }
+
     /// Return a pretty string representation of the ABI tag.
-    pub fn pretty(self) -> Option<String> {
+    pub fn pretty(self) -> Option<Cow<'static, str>> {
         match self {
             Self::None => None,
             Self::Abi3 => None,
+            Self::Abi3T => Some(Cow::Borrowed("stable ABI for free-threaded CPython")),
             Self::CPython {
                 variant,
                 python_version,
@@ -148,26 +159,26 @@ impl AbiTag {
                 } else {
                     ""
                 };
-                Some(format!(
+                Some(Cow::Owned(format!(
                     "{}CPython {}.{}",
                     prefix, python_version.0, python_version.1
-                ))
+                )))
             }
             Self::PyPy {
                 implementation_version,
                 ..
-            } => Some(format!(
+            } => Some(Cow::Owned(format!(
                 "PyPy {}.{}",
                 implementation_version.0, implementation_version.1
-            )),
+            ))),
             Self::GraalPy {
                 implementation_version,
                 ..
-            } => Some(format!(
+            } => Some(Cow::Owned(format!(
                 "GraalPy {}.{}",
                 implementation_version.0, implementation_version.1
-            )),
-            Self::Pyston { .. } => Some("Pyston".to_string()),
+            ))),
+            Self::Pyston { .. } => Some(Cow::Borrowed("Pyston")),
         }
     }
 }
@@ -178,6 +189,7 @@ impl std::fmt::Display for AbiTag {
         match self {
             Self::None => write!(f, "none"),
             Self::Abi3 => write!(f, "abi3"),
+            Self::Abi3T => write!(f, "abi3t"),
             Self::CPython {
                 variant,
                 python_version: (major, minor),
@@ -233,7 +245,7 @@ impl FromStr for AbiTag {
                     tag: full_tag.to_string(),
                 })?
                 .checked_sub(b'0')
-                .and_then(|d| if d < 10 { Some(d) } else { None })
+                .filter(|digit| *digit < 10)
                 .ok_or_else(|| ParseAbiTagError::InvalidMajorVersion {
                     implementation,
                     tag: full_tag.to_string(),
@@ -266,7 +278,7 @@ impl FromStr for AbiTag {
                     tag: full_tag.to_string(),
                 })?
                 .checked_sub(b'0')
-                .and_then(|d| if d < 10 { Some(d) } else { None })
+                .filter(|digit| *digit < 10)
                 .ok_or_else(|| ParseAbiTagError::InvalidImplMajorVersion {
                     implementation,
                     tag: full_tag.to_string(),
@@ -289,6 +301,8 @@ impl FromStr for AbiTag {
             Ok(Self::None)
         } else if s == "abi3" {
             Ok(Self::Abi3)
+        } else if s == "abi3t" {
+            Ok(Self::Abi3T)
         } else if let Some(cp) = s.strip_prefix("cp") {
             // Ex) `cp39m`, `cp310t`
             let version_end = cp.find(|c: char| !c.is_ascii_digit()).unwrap_or(cp.len());
@@ -355,12 +369,18 @@ impl FromStr for AbiTag {
                         tag: s.to_string(),
                     })?;
             let (impl_major, impl_minor) = parse_impl_version(impl_ver_str, "GraalPy", s)?;
-            let (py_ver_str, _) =
+            let (py_ver_str, suffix) =
                 rest.split_once('_')
                     .ok_or_else(|| ParseAbiTagError::InvalidFormat {
                         implementation: "GraalPy",
                         tag: s.to_string(),
                     })?;
+            if suffix != "native" {
+                return Err(ParseAbiTagError::InvalidFormat {
+                    implementation: "GraalPy",
+                    tag: s.to_string(),
+                });
+            }
             let (major, minor) = parse_python_version(py_ver_str, "GraalPy", s)?;
             Ok(Self::GraalPy {
                 python_version: (major, minor),
@@ -390,7 +410,7 @@ impl FromStr for AbiTag {
     }
 }
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(DebugNoInline, thiserror::Error, PartialEq, Eq)]
 pub enum ParseAbiTagError {
     #[error("Unknown ABI tag format: {0}")]
     UnknownFormat(String),
@@ -463,21 +483,33 @@ mod tests {
     fn abi3() {
         assert_eq!(AbiTag::from_str("abi3"), Ok(AbiTag::Abi3));
         assert_eq!(AbiTag::Abi3.to_string(), "abi3");
+        assert!(AbiTag::Abi3.is_stable_abi());
+    }
+
+    #[test]
+    fn abi3t() {
+        assert_eq!(AbiTag::from_str("abi3t"), Ok(AbiTag::Abi3T));
+        assert_eq!(AbiTag::Abi3T.to_string(), "abi3t");
+        assert!(AbiTag::Abi3T.is_stable_abi());
+        assert_eq!(
+            AbiTag::Abi3T.pretty().as_deref(),
+            Some("stable ABI for free-threaded CPython")
+        );
     }
 
     #[test]
     fn cpython_abi() {
         let tag = AbiTag::from_str("cp39").unwrap();
         assert_eq!(tag.to_string(), "cp39");
-        assert_eq!(tag.pretty(), Some("CPython 3.9".to_string()));
+        assert_eq!(tag.pretty().as_deref(), Some("CPython 3.9"));
 
         let tag = AbiTag::from_str("cp37m").unwrap();
         assert_eq!(tag.to_string(), "cp37m");
-        assert_eq!(tag.pretty(), Some("CPython 3.7".to_string()));
+        assert_eq!(tag.pretty().as_deref(), Some("CPython 3.7"));
 
         let tag = AbiTag::from_str("cp313t").unwrap();
         assert_eq!(tag.to_string(), "cp313t");
-        assert_eq!(tag.pretty(), Some("free-threaded CPython 3.13".to_string()));
+        assert_eq!(tag.pretty().as_deref(), Some("free-threaded CPython 3.13"));
 
         assert_eq!(
             AbiTag::from_str("cpXY"),
@@ -564,6 +596,20 @@ mod tests {
             Err(ParseAbiTagError::InvalidFormat {
                 implementation: "GraalPy",
                 tag: "graalpy310_graalpyXY".to_string()
+            })
+        );
+        assert_eq!(
+            AbiTag::from_str("graalpy240_310_wrong"),
+            Err(ParseAbiTagError::InvalidFormat {
+                implementation: "GraalPy",
+                tag: "graalpy240_310_wrong".to_string()
+            })
+        );
+        assert_eq!(
+            AbiTag::from_str("graalpy240_310_native_extra"),
+            Err(ParseAbiTagError::InvalidFormat {
+                implementation: "GraalPy",
+                tag: "graalpy240_310_native_extra".to_string()
             })
         );
     }

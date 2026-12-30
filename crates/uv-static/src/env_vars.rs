@@ -19,19 +19,63 @@ impl EnvVars {
     #[attr_added_in("0.6.0")]
     pub const UV: &'static str = "UV";
 
+    /// The path to the Ruff binary used by `uv format`.
+    #[attr_added_in("0.11.22")]
+    pub const RUFF: &'static str = "RUFF";
+
+    /// The path to the ty binary used by `uv check`.
+    #[attr_added_in("0.11.22")]
+    pub const TY: &'static str = "TY";
+
     /// Equivalent to the `--offline` command-line argument. If set, uv will disable network access.
     #[attr_added_in("0.5.9")]
     pub const UV_OFFLINE: &'static str = "UV_OFFLINE";
 
     /// Equivalent to the `--default-index` command-line argument. If set, uv will use
-    /// this URL as the default index when searching for packages.
+    /// this index as the default index when searching for packages.
     #[attr_added_in("0.4.23")]
     pub const UV_DEFAULT_INDEX: &'static str = "UV_DEFAULT_INDEX";
 
     /// Equivalent to the `--index` command-line argument. If set, uv will use this
-    /// space-separated list of URLs as additional indexes when searching for packages.
+    /// space-separated list of additional indexes when searching for packages.
     #[attr_added_in("0.4.23")]
     pub const UV_INDEX: &'static str = "UV_INDEX";
+
+    /// A whitespace-separated list of named [proxy indexes](../concepts/indexes.md#proxy-indexes)
+    /// in the form `name=URL`. For each proxy, set `UV_PROXY_INDEX_{name}_PROXY_FOR` and
+    /// `UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL`.
+    #[attr_added_in("0.13.13")]
+    pub const UV_PROXY_INDEX: &'static str = "UV_PROXY_INDEX";
+
+    /// If the default index is just the URL of a configured proxy, use its upstream at the
+    /// same priority. This lets older clients keep using the proxy URL as their default index
+    /// while uv records upstream URLs in lockfiles.
+    #[attr_added_in("0.13.13")]
+    pub const UV_DEFAULT_INDEX_IS_PROXY: &'static str = "UV_DEFAULT_INDEX_IS_PROXY";
+
+    /// The upstream index name or Simple API URL for a proxy declared in `UV_PROXY_INDEX`.
+    /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_PROXY_FOR`.
+    #[attr_added_in("0.13.13")]
+    #[attr_env_var_pattern("UV_PROXY_INDEX_{name}_PROXY_FOR")]
+    pub fn proxy_index_proxy_for(name: &str) -> String {
+        format!("UV_PROXY_INDEX_{name}_PROXY_FOR")
+    }
+
+    /// The URL prefix for package downloads from a proxy declared in `UV_PROXY_INDEX`.
+    /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_ARTIFACT_BASE_URL`.
+    #[attr_added_in("0.13.13")]
+    #[attr_env_var_pattern("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")]
+    pub fn proxy_index_artifact_base_url(name: &str) -> String {
+        format!("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")
+    }
+
+    /// Sets or overrides `artifact-base-url` for a named index.
+    /// For an index named `my-index`, set `UV_INDEX_MY_INDEX_ARTIFACT_BASE_URL`.
+    #[attr_added_in("0.13.13")]
+    #[attr_env_var_pattern("UV_INDEX_{name}_ARTIFACT_BASE_URL")]
+    pub fn index_artifact_base_url(name: &str) -> String {
+        format!("UV_INDEX_{name}_ARTIFACT_BASE_URL")
+    }
 
     /// Equivalent to the `--index-url` command-line argument. If set, uv will use this
     /// URL as the default index when searching for packages.
@@ -85,11 +129,16 @@ impl EnvVars {
     pub const UV_FORK_STRATEGY: &'static str = "UV_FORK_STRATEGY";
 
     /// Equivalent to the `--system` command-line argument. If set to `true`, uv will
-    /// use the first Python interpreter found in the system `PATH`.
+    /// skip virtual environments when looking for a Python interpreter in `uv pip` and
+    /// `uv python find`.
     ///
-    /// WARNING: `UV_SYSTEM_PYTHON=true` is intended for use in continuous integration (CI)
+    /// WARNING: `UV_PIP_SYSTEM_PYTHON=true` is intended for use in continuous integration (CI)
     /// or containerized environments and should be used with caution, as modifying the system
     /// Python can lead to unexpected behavior.
+    #[attr_added_in("0.14.0")]
+    pub const UV_PIP_SYSTEM_PYTHON: &'static str = "UV_PIP_SYSTEM_PYTHON";
+
+    /// Deprecated alias for `UV_PIP_SYSTEM_PYTHON`. Only used when `UV_PIP_SYSTEM_PYTHON` is unset.
     #[attr_added_in("0.1.18")]
     pub const UV_SYSTEM_PYTHON: &'static str = "UV_SYSTEM_PYTHON";
 
@@ -107,10 +156,26 @@ impl EnvVars {
     #[attr_added_in("0.1.32")]
     pub const UV_BREAK_SYSTEM_PACKAGES: &'static str = "UV_BREAK_SYSTEM_PACKAGES";
 
-    /// Equivalent to the `--native-tls` command-line argument. If set to `true`, uv will
-    /// use the system's trust store instead of the bundled `webpki-roots` crate.
-    #[attr_added_in("0.1.19")]
-    pub const UV_NATIVE_TLS: &'static str = "UV_NATIVE_TLS";
+    /// Equivalent to the `--system-certs` command-line argument. Set to `1` to use the system
+    /// certificate store or `0` to use the bundled Mozilla roots.
+    #[attr_added_in("0.11.0")]
+    pub const UV_SYSTEM_CERTS: &'static str = "UV_SYSTEM_CERTS";
+
+    /// Equivalent to the `--tls-ca-store` command-line argument. Set to `system` to use the
+    /// system store or `bundled` to use the bundled Mozilla roots. Both `webpki` and `mozilla`
+    /// are aliases for `bundled`.
+    ///
+    /// On macOS and Windows, uv uses the system store by default. On Linux, uv uses bundled
+    /// Mozilla roots by default. A future release will prefer the system store on Linux.
+    /// To try the new default, enable the `system-certs-default` preview feature.
+    ///
+    /// To trust both stores, set `UV_TLS_CA_STORE=system,bundled`. Use this combination with
+    /// caution, as it can restore trust in roots removed from the system store.
+    ///
+    /// This variable takes precedence over `UV_SYSTEM_CERTS`. Custom CA certificates specified
+    /// with `SSL_CERT_FILE` or `SSL_CERT_DIR` override the selected stores.
+    #[attr_added_in("0.13.17")]
+    pub const UV_TLS_CA_STORE: &'static str = "UV_TLS_CA_STORE";
 
     /// Equivalent to the `--index-strategy` command-line argument.
     ///
@@ -124,6 +189,17 @@ impl EnvVars {
     /// uv will require that all dependencies have a hash specified in the requirements file.
     #[attr_added_in("0.1.34")]
     pub const UV_REQUIRE_HASHES: &'static str = "UV_REQUIRE_HASHES";
+
+    /// Require hashes for build dependencies across project, build, tool, and pip commands.
+    #[attr_added_in("0.13.0")]
+    pub const UV_REQUIRE_BUILD_HASHES: &'static str = "UV_REQUIRE_BUILD_HASHES";
+
+    /// Require wheel metadata to be fetched with HTTP range requests when separate metadata is
+    /// unavailable. If set to `true`, uv will fail instead of downloading the entire wheel.
+    #[attr_hidden]
+    #[attr_added_in("0.12.8")]
+    pub const UV_REQUIRE_METADATA_RANGE_REQUESTS: &'static str =
+        "UV_REQUIRE_METADATA_RANGE_REQUESTS";
 
     /// Equivalent to the `--constraints` command-line argument. If set, uv will use this
     /// file as the constraints file. Uses space-separated list of files.
@@ -179,19 +255,29 @@ impl EnvVars {
     #[attr_added_in("0.2.30")]
     pub const UV_NO_CONFIG: &'static str = "UV_NO_CONFIG";
 
-    /// Equivalent to the `--isolated` command-line argument. If set, uv will avoid discovering
-    /// a `pyproject.toml` or `uv.toml` file.
+    /// If set, uv will not read system-level configuration files.
+    #[attr_added_in("0.11.16")]
+    pub const UV_NO_SYSTEM_CONFIG: &'static str = "UV_NO_SYSTEM_CONFIG";
+
+    /// Use an isolated virtual environment for commands that support `--isolated`, such as
+    /// `uv run`, `uv check`, and `uv tool run`.
     #[attr_added_in("0.8.14")]
     pub const UV_ISOLATED: &'static str = "UV_ISOLATED";
 
     /// Equivalent to the `--exclude-newer` command-line argument. If set, uv will
-    /// exclude distributions published after the specified date.
+    /// exclude distributions published after the specified date. Set to `false` to disable
+    /// `exclude-newer`.
     #[attr_added_in("0.2.12")]
     pub const UV_EXCLUDE_NEWER: &'static str = "UV_EXCLUDE_NEWER";
 
     /// Whether uv should prefer system or managed Python versions.
     #[attr_added_in("0.3.2")]
     pub const UV_PYTHON_PREFERENCE: &'static str = "UV_PYTHON_PREFERENCE";
+
+    /// Selects the architecture for Python requests that do not specify one, e.g., `x86_64`
+    /// or `aarch64`. Requests that name an interpreter executable take precedence.
+    #[attr_added_in("0.12.22")]
+    pub const UV_PYTHON_ARCH: &'static str = "UV_PYTHON_ARCH";
 
     /// Require use of uv-managed Python versions.
     #[attr_added_in("0.6.8")]
@@ -208,7 +294,8 @@ impl EnvVars {
     pub const UV_PYTHON_DOWNLOADS: &'static str = "UV_PYTHON_DOWNLOADS";
 
     /// Overrides the environment-determined libc on linux systems when filling in the current platform
-    /// within Python version requests. Options are: `gnu`, `gnueabi`, `gnueabihf`, `musl`, and `none`.
+    /// within Python version requests. Options are: `gnu`, `gnueabi`, `gnueabihf`, `musl`,
+    /// `musleabi`, `musleabihf`, and `none`.
     #[attr_added_in("0.7.22")]
     pub const UV_LIBC: &'static str = "UV_LIBC";
 
@@ -247,6 +334,38 @@ impl EnvVars {
     #[attr_added_in("0.9.9")]
     pub const UV_NO_DEFAULT_GROUPS: &'static str = "UV_NO_DEFAULT_GROUPS";
 
+    /// Equivalent to the `--no-install-project` command-line argument. If set, uv will
+    /// install the project's dependencies but not the project itself.
+    #[attr_added_in("0.11.20")]
+    pub const UV_NO_INSTALL_PROJECT: &'static str = "UV_NO_INSTALL_PROJECT";
+
+    /// Equivalent to the `--no-install-workspace` command-line argument. If set, uv will
+    /// install workspace dependencies but not workspace members (including the current
+    /// project).
+    #[attr_added_in("0.11.20")]
+    pub const UV_NO_INSTALL_WORKSPACE: &'static str = "UV_NO_INSTALL_WORKSPACE";
+
+    /// Equivalent to the `--no-install-local` command-line argument. If set, uv will skip
+    /// the current project, workspace members, and any other local (path or editable)
+    /// packages, installing only remote dependencies.
+    #[attr_added_in("0.11.20")]
+    pub const UV_NO_INSTALL_LOCAL: &'static str = "UV_NO_INSTALL_LOCAL";
+
+    /// Equivalent to the hidden `--only-install-project` command-line argument.
+    #[attr_hidden]
+    #[attr_added_in("0.11.20")]
+    pub const UV_ONLY_INSTALL_PROJECT: &'static str = "UV_ONLY_INSTALL_PROJECT";
+
+    /// Equivalent to the hidden `--only-install-workspace` command-line argument.
+    #[attr_hidden]
+    #[attr_added_in("0.11.20")]
+    pub const UV_ONLY_INSTALL_WORKSPACE: &'static str = "UV_ONLY_INSTALL_WORKSPACE";
+
+    /// Equivalent to the hidden `--only-install-local` command-line argument.
+    #[attr_hidden]
+    #[attr_added_in("0.11.20")]
+    pub const UV_ONLY_INSTALL_LOCAL: &'static str = "UV_ONLY_INSTALL_LOCAL";
+
     /// Equivalent to the `--no-binary` command-line argument. If set, uv will install
     /// all packages from source. The resolver will still use pre-built wheels to
     /// extract package metadata, if available.
@@ -258,13 +377,15 @@ impl EnvVars {
     #[attr_added_in("0.5.30")]
     pub const UV_NO_BINARY_PACKAGE: &'static str = "UV_NO_BINARY_PACKAGE";
 
-    /// Equivalent to the `--no-build` command-line argument. If set, uv will not build
-    /// source distributions.
+    /// Equivalent to the `--no-build` command-line argument. If set, uv will not build source
+    /// distributions. First-party packages, such as projects in the workspace, will still be
+    /// built.
     #[attr_added_in("0.1.40")]
     pub const UV_NO_BUILD: &'static str = "UV_NO_BUILD";
 
-    /// Equivalent to the `--no-build-package` command line argument. If set, uv will
-    /// not build source distributions for the given space-delimited list of packages.
+    /// Equivalent to the `--no-build-package` command line argument. If set, uv will not build
+    /// source distributions for the given space-delimited list of packages. First-party packages,
+    /// such as projects in the workspace, will still be built.
     #[attr_added_in("0.6.5")]
     pub const UV_NO_BUILD_PACKAGE: &'static str = "UV_NO_BUILD_PACKAGE";
 
@@ -298,12 +419,18 @@ impl EnvVars {
     #[attr_added_in("0.4.16")]
     pub const UV_PUBLISH_PASSWORD: &'static str = "UV_PUBLISH_PASSWORD";
 
+    /// Equivalent to the `--check-url` command-line argument in `uv publish`.
     /// Don't upload a file if it already exists on the index. The value is the URL of the index.
     #[attr_added_in("0.4.30")]
     pub const UV_PUBLISH_CHECK_URL: &'static str = "UV_PUBLISH_CHECK_URL";
 
+    /// Equivalent to the `--attestations` command-line argument in `uv publish`.
+    /// Controls when uv generates PEP 740 publish attestations.
+    #[attr_added_in("0.13.14")]
+    pub const UV_PUBLISH_ATTESTATIONS: &'static str = "UV_PUBLISH_ATTESTATIONS";
+
     /// Equivalent to the `--no-attestations` command-line argument in `uv publish`. If set,
-    /// uv will skip uploading any collected attestations for the published distributions.
+    /// uv will skip generating and uploading attestations.
     #[attr_added_in("0.9.12")]
     pub const UV_PUBLISH_NO_ATTESTATIONS: &'static str = "UV_PUBLISH_NO_ATTESTATIONS";
 
@@ -329,6 +456,10 @@ impl EnvVars {
     /// Equivalent to the `--preview-features` argument. Enables specific preview features.
     #[attr_added_in("0.8.4")]
     pub const UV_PREVIEW_FEATURES: &'static str = "UV_PREVIEW_FEATURES";
+
+    /// Equivalent to the `--variants-target` argument.
+    #[attr_hidden]
+    pub const UV_VARIANTS_TARGET: &'static str = "UV_VARIANTS_TARGET";
 
     /// Equivalent to the `--token` argument for self update. A GitHub token for authentication.
     #[attr_added_in("0.4.10")]
@@ -366,6 +497,10 @@ impl EnvVars {
     /// packages.
     #[attr_added_in("0.1.45")]
     pub const UV_CONCURRENT_INSTALLS: &'static str = "UV_CONCURRENT_INSTALLS";
+
+    /// Controls the number of threads used to read cached HTTP responses.
+    #[attr_added_in("0.11.29")]
+    pub const UV_CONCURRENT_CACHE_READS: &'static str = "UV_CONCURRENT_CACHE_READS";
 
     /// Equivalent to the `--no-progress` command-line argument. Disables all progress output. For
     /// example, spinners and progress bars.
@@ -413,6 +548,14 @@ impl EnvVars {
     #[attr_added_in("0.8.0")]
     pub const UV_PYTHON_INSTALL_REGISTRY: &'static str = "UV_PYTHON_INSTALL_REGISTRY";
 
+    /// Disable use of the Windows registry for Python discovery and registration.
+    ///
+    /// When set, uv will not discover Python interpreters from the Windows registry or Microsoft
+    /// Store locations, and managed Python installations will not be registered in the Windows
+    /// registry.
+    #[attr_added_in("0.11.8")]
+    pub const UV_PYTHON_NO_REGISTRY: &'static str = "UV_PYTHON_NO_REGISTRY";
+
     /// Managed Python installations information is hardcoded in the `uv` binary.
     ///
     /// This variable can be set to a local path or URL pointing to
@@ -435,6 +578,9 @@ impl EnvVars {
     /// The provided URL will replace `https://github.com/astral-sh/python-build-standalone/releases/download` in, e.g.,
     /// `https://github.com/astral-sh/python-build-standalone/releases/download/20240713/cpython-3.12.4%2B20240713-aarch64-apple-darwin-install_only.tar.gz`.
     /// Distributions can be read from a local directory by using the `file://` URL scheme.
+    ///
+    /// This more-specific mirror takes precedence over
+    /// [`UV_ASTRAL_MIRROR_URL`](Self::UV_ASTRAL_MIRROR_URL) for CPython downloads.
     #[attr_added_in("0.2.35")]
     pub const UV_PYTHON_INSTALL_MIRROR: &'static str = "UV_PYTHON_INSTALL_MIRROR";
 
@@ -447,6 +593,44 @@ impl EnvVars {
     /// Distributions can be read from a local directory by using the `file://` URL scheme.
     #[attr_added_in("0.2.35")]
     pub const UV_PYPY_INSTALL_MIRROR: &'static str = "UV_PYPY_INSTALL_MIRROR";
+
+    /// Managed GraalPy installations are downloaded from [GitHub](https://github.com/oracle/graalpython/releases).
+    ///
+    /// This variable can be set to a mirror URL to use a different source for GraalPy installations.
+    /// The provided URL will replace `https://github.com/oracle/graalpython/releases/download` in, e.g.,
+    /// `https://github.com/oracle/graalpython/releases/download/graal-24.2.2/graalpy-24.2.2-macos-aarch64.tar.gz`.
+    /// Distributions can be read from a local directory by using the `file://` URL scheme.
+    #[attr_added_in("0.12.24")]
+    pub const UV_GRAALPY_INSTALL_MIRROR: &'static str = "UV_GRAALPY_INSTALL_MIRROR";
+
+    /// Managed Pyodide installations are downloaded from [GitHub](https://github.com/pyodide/pyodide/releases).
+    ///
+    /// This variable can be set to a mirror URL to use a different source for Pyodide installations.
+    /// The provided URL will replace `https://github.com/pyodide/pyodide/releases/download` in, e.g.,
+    /// `https://github.com/pyodide/pyodide/releases/download/0.29.5/xbuildenv-0.29.5.tar.gz`.
+    /// Distributions can be read from a local directory by using the `file://` URL scheme.
+    #[attr_added_in("0.12.24")]
+    pub const UV_PYODIDE_INSTALL_MIRROR: &'static str = "UV_PYODIDE_INSTALL_MIRROR";
+
+    /// Replaces the `https://releases.astral.sh` base URL for all Astral-mirrored
+    /// metadata and artifact downloads.
+    ///
+    /// When set, uv uses only the configured mirror URL and does not fall back to
+    /// GitHub or raw GitHub. Path components in the URL are preserved: only
+    /// trailing slashes are trimmed before appending the normal path suffix
+    /// (e.g., `/github/versions/main/v1/uv.ndjson`).
+    ///
+    /// This is useful for proxy repositories (e.g., Artifactory, Nexus) that
+    /// mirror `releases.astral.sh`.
+    ///
+    /// More-specific sources take precedence:
+    /// [`UV_PYTHON_INSTALL_MIRROR`](Self::UV_PYTHON_INSTALL_MIRROR) and
+    /// `python-install-mirror` override this variable for CPython downloads, while
+    /// [`UV_INSTALLER_GITHUB_BASE_URL`](Self::UV_INSTALLER_GITHUB_BASE_URL) and
+    /// [`UV_INSTALLER_GHE_BASE_URL`](Self::UV_INSTALLER_GHE_BASE_URL) override this
+    /// variable for `uv self update`.
+    #[attr_added_in("0.11.14")]
+    pub(crate) const UV_ASTRAL_MIRROR_URL: &'static str = "UV_ASTRAL_MIRROR_URL";
 
     /// Pin managed CPython versions to a specific build version.
     ///
@@ -489,10 +673,12 @@ impl EnvVars {
     #[attr_added_in("0.5.21")]
     pub const UV_VENV_SEED: &'static str = "UV_VENV_SEED";
 
-    /// Used to override `PATH` to limit Python executable availability in the test suite.
-    #[attr_hidden]
-    #[attr_added_in("0.0.5")]
-    pub const UV_TEST_PYTHON_PATH: &'static str = "UV_TEST_PYTHON_PATH";
+    /// Used to override `PATH` for Python executable discovery.
+    ///
+    /// When set, uv will search for Python interpreters in the directories specified by this
+    /// variable instead of `PATH`.
+    #[attr_added_in("0.11.8")]
+    pub const UV_PYTHON_SEARCH_PATH: &'static str = "UV_PYTHON_SEARCH_PATH";
 
     /// Include resolver and installer output related to environment modifications.
     #[attr_hidden]
@@ -507,6 +693,19 @@ impl EnvVars {
     /// Use to disable line wrapping for diagnostics.
     #[attr_added_in("0.0.5")]
     pub const UV_NO_WRAP: &'static str = "UV_NO_WRAP";
+
+    /// Set to `1` to enable the automatic malware check that runs after `uv sync`.
+    ///
+    /// When enabled, uv performs a lightweight check against the OSV database for known
+    /// malware advisories after every lockfile sync. Set this variable to `0` to opt out.
+    #[attr_added_in("0.11.16")]
+    pub const UV_MALWARE_CHECK: &'static str = "UV_MALWARE_CHECK";
+
+    /// Override the vulnerability service URL for the automatic malware check.
+    ///
+    /// Defaults to the OSV API endpoint (`https://api.osv.dev/`).
+    #[attr_added_in("0.11.16")]
+    pub const UV_MALWARE_CHECK_URL: &'static str = "UV_MALWARE_CHECK_URL";
 
     /// Provides the HTTP Basic authentication username for a named index.
     ///
@@ -558,6 +757,17 @@ impl EnvVars {
     #[attr_added_in("0.2.0")]
     pub const UV_INTERNAL__PARENT_INTERPRETER: &'static str = "UV_INTERNAL__PARENT_INTERPRETER";
 
+    /// Used to identify the source tree when invoking PEP 517 build hooks.
+    #[attr_hidden]
+    #[attr_added_in("0.11.22")]
+    pub const UV_INTERNAL__BUILD_DIR: &'static str = "UV_INTERNAL__BUILD_DIR";
+
+    /// Set to `1` to include Git metadata in development builds.
+    /// Release builds include Git metadata by default.
+    #[attr_hidden]
+    #[attr_added_in("0.12.16")]
+    pub const UV_INTERNAL__BUILD_GIT_INFO: &'static str = "UV_INTERNAL__BUILD_GIT_INFO";
+
     /// Used to force showing the derivation tree during resolver error reporting.
     #[attr_hidden]
     #[attr_added_in("0.3.0")]
@@ -567,6 +777,11 @@ impl EnvVars {
     #[attr_hidden]
     #[attr_added_in("0.3.4")]
     pub const UV_INTERNAL__TEST_DIR: &'static str = "UV_INTERNAL__TEST_DIR";
+
+    /// Configure `RUST_LOG` for commands spawned by the test suite.
+    #[attr_hidden]
+    #[attr_added_in("0.12.18")]
+    pub const UV_INTERNAL__TEST_RUST_LOG: &'static str = "UV_INTERNAL__TEST_RUST_LOG";
 
     /// Path to a directory on a filesystem that supports copy-on-write, e.g., btrfs or APFS.
     ///
@@ -592,7 +807,15 @@ impl EnvVars {
     #[attr_added_in("0.10.5")]
     pub const UV_INTERNAL__TEST_ALT_FS: &'static str = "UV_INTERNAL__TEST_ALT_FS";
 
-    /// Path to a directory on a filesystem with a low hardlink limit (e.g., minix with ~250).
+    /// Network path to a directory on an SMB filesystem for testing.
+    ///
+    /// When populated, uv will run additional tests that cover SMB-specific filesystem behavior.
+    #[attr_hidden]
+    #[attr_added_in("0.11.16")]
+    pub const UV_INTERNAL__TEST_SMB_FS: &'static str = "UV_INTERNAL__TEST_SMB_FS";
+
+    /// Path to a directory on a filesystem that supports 64-character cache filenames
+    /// and limits each file to fewer than 66,000 hardlinks, such as ext4.
     ///
     /// When populated, uv will run additional tests that exercise EMLINK recovery.
     #[attr_hidden]
@@ -609,11 +832,37 @@ impl EnvVars {
     #[attr_added_in("0.9.15")]
     pub const UV_INTERNAL__TEST_LFS_DISABLED: &'static str = "UV_INTERNAL__TEST_LFS_DISABLED";
 
-    /// Marker variable to track whether `PYTHONHOME` was set by uv.
-    /// Used by the Windows trampoline to distinguish uv-set values from user-set values.
+    /// Used to disable delay for HTTP retries in tests.
     #[attr_hidden]
-    #[attr_added_in("0.9.29")]
-    pub const UV_INTERNAL__PYTHONHOME: &'static str = "UV_INTERNAL__PYTHONHOME";
+    #[attr_added_in("0.12.18")]
+    pub const UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY: &'static str =
+        "UV_INTERNAL__TEST_NO_HTTP_RETRY_DELAY";
+
+    /// Hide progress messages with non-deterministic order in tests.
+    #[attr_hidden]
+    #[attr_added_in("0.12.18")]
+    pub const UV_INTERNAL__TEST_NO_CLI_PROGRESS: &'static str = "UV_INTERNAL__TEST_NO_CLI_PROGRESS";
+
+    /// Used to mock the current timestamp for relative `--exclude-newer` times in tests.
+    /// Should be set to an RFC 3339 timestamp (e.g., `2025-11-21T12:00:00Z`).
+    #[attr_hidden]
+    #[attr_added_in("0.12.18")]
+    pub const UV_INTERNAL__TEST_CURRENT_TIMESTAMP: &'static str =
+        "UV_INTERNAL__TEST_CURRENT_TIMESTAMP";
+
+    /// When set to a timestamp, applies an `exclude-newer` filter to the versions
+    /// considered available from indexes.
+    ///
+    /// This is used for reproducible resolver error messages. When `exclude-newer`
+    /// is used, we retain information about the available versions to improve error
+    /// messages. In contrast, versions published after this cutoff are considered
+    /// non-existent.
+    ///
+    /// Should be set to an RFC 3339 timestamp (e.g., `2024-03-25T00:00:00Z`).
+    #[attr_hidden]
+    #[attr_added_in("0.12.18")]
+    pub const UV_INTERNAL__TEST_AVAILABLE_VERSION_CUTOFF: &'static str =
+        "UV_INTERNAL__TEST_AVAILABLE_VERSION_CUTOFF";
 
     /// Path to system-level configuration directory on Unix systems.
     #[attr_added_in("0.4.26")]
@@ -647,17 +896,33 @@ impl EnvVars {
     #[attr_added_in("0.2.16")]
     pub const XDG_BIN_HOME: &'static str = "XDG_BIN_HOME";
 
-    /// Custom certificate bundle file path for SSL connections.
+    /// Path to a CA certificate bundle file for TLS connections.
     ///
-    /// Takes precedence over `UV_NATIVE_TLS` when set.
+    /// Requires a PEM-encoded certificate file (e.g., `certs.pem`, `ca-bundle.crt`). DER-encoded
+    /// files are not supported.
+    ///
+    /// A non-empty value overrides the default certificate source (bundled Mozilla roots or
+    /// system certificates). If `SSL_CERT_DIR` is also set, uv trusts certificates from both
+    /// the file and the directories.
     #[attr_added_in("0.1.14")]
     pub const SSL_CERT_FILE: &'static str = "SSL_CERT_FILE";
 
-    /// Custom path for certificate bundles for SSL connections.
-    /// Multiple entries are supported separated using a platform-specific
-    /// delimiter (`:` on Unix, `;` on Windows).
+    /// Path to a directory containing PEM-encoded CA certificate files for TLS connections.
     ///
-    /// Takes precedence over `UV_NATIVE_TLS` when set.
+    /// Multiple entries are supported, separated using a platform-specific delimiter (`:` on Unix,
+    /// `;` on Windows).
+    ///
+    /// Certificates are usually stored with `.pem`, `.crt`, or `.cer` extensions, but uv will
+    /// attempt to read a certificate from any regular file in the provided `SSL_CERT_DIR`.
+    ///
+    /// Files that cannot be parsed as PEM certificates are ignored. uv resolves symlinks and
+    /// ignores dangling symlinks.
+    ///
+    /// Only PEM-encoded files are supported, i.e., DER-encoded files are not supported.
+    ///
+    /// A non-empty value overrides the default certificate source (bundled Mozilla roots or
+    /// system certificates). If `SSL_CERT_FILE` is also set, uv trusts certificates from both
+    /// the file and the directories.
     #[attr_added_in("0.9.10")]
     pub const SSL_CERT_DIR: &'static str = "SSL_CERT_DIR";
 
@@ -768,7 +1033,7 @@ impl EnvVars {
     pub const KSH_VERSION: &'static str = "KSH_VERSION";
 
     /// Used to detect PowerShell usage (set by PowerShell on all platforms).
-    #[attr_added_in("next version")]
+    #[attr_added_in("0.10.0")]
     pub const PS_MODULE_PATH: &'static str = "PSModulePath";
 
     /// Used with `--python-platform macos` and related variants to set the
@@ -898,6 +1163,12 @@ impl EnvVars {
     #[attr_added_in("0.4.29")]
     pub const GIT_CEILING_DIRECTORIES: &'static str = "GIT_CEILING_DIRECTORIES";
 
+    /// Cleared for uv's git invocations to ensure git behaves correctly in
+    /// spite of an odd environment.
+    #[attr_hidden]
+    #[attr_added_in("0.11.8")]
+    pub const GIT_COMMON_DIR: &'static str = "GIT_COMMON_DIR";
+
     /// Indicates that the current process is running in GitHub Actions.
     ///
     /// `uv publish` may attempt trusted publishing flows when set
@@ -916,6 +1187,11 @@ impl EnvVars {
     #[attr_hidden]
     #[attr_added_in("0.8.18")]
     pub const PYPI_ID_TOKEN: &'static str = "PYPI_ID_TOKEN";
+
+    /// The GitLab CI ID token with audience `sigstore` for signing publish attestations.
+    #[attr_hidden]
+    #[attr_added_in("0.13.14")]
+    pub const SIGSTORE_ID_TOKEN: &'static str = "SIGSTORE_ID_TOKEN";
 
     /// Used for testing GitLab CI trusted publishing.
     #[attr_hidden]
@@ -945,6 +1221,11 @@ impl EnvVars {
     #[attr_hidden]
     #[attr_added_in("0.7.13")]
     pub const PYTHONHOME: &'static str = "PYTHONHOME";
+
+    /// Overrides the executable Python uses to determine its environment.
+    #[attr_hidden]
+    #[attr_added_in("0.12.4")]
+    pub const PYTHONEXECUTABLE: &'static str = "PYTHONEXECUTABLE";
 
     /// Used to correctly detect virtual environments when using trampolines.
     #[attr_hidden]
@@ -1066,6 +1347,11 @@ impl EnvVars {
     #[attr_added_in("0.1.11")]
     pub const CARGO_MANIFEST_DIR: &'static str = "CARGO_MANIFEST_DIR";
 
+    /// The Cargo profile family: `debug` for profiles derived from `dev`, or `release`.
+    #[attr_hidden]
+    #[attr_added_in("0.12.16")]
+    pub const PROFILE: &'static str = "PROFILE";
+
     /// Specifies the directory where Cargo stores build artifacts (target directory).
     #[attr_hidden]
     #[attr_added_in("0.0.5")]
@@ -1118,15 +1404,6 @@ impl EnvVars {
     #[attr_added_in("0.1.34")]
     pub const KEYRING_TEST_CREDENTIALS: &'static str = "KEYRING_TEST_CREDENTIALS";
 
-    /// Used to disable delay for HTTP retries in tests.
-    #[attr_added_in("0.7.21")]
-    pub const UV_TEST_NO_HTTP_RETRY_DELAY: &'static str = "UV_TEST_NO_HTTP_RETRY_DELAY";
-
-    /// Used to set a packse index url for tests.
-    #[attr_hidden]
-    #[attr_added_in("0.2.12")]
-    pub const UV_TEST_PACKSE_INDEX: &'static str = "UV_TEST_PACKSE_INDEX";
-
     /// Used for testing named indexes in tests.
     #[attr_hidden]
     #[attr_added_in("0.5.21")]
@@ -1142,17 +1419,6 @@ impl EnvVars {
     #[attr_added_in("0.7.15")]
     pub const UV_GITHUB_FAST_PATH_URL: &'static str = "UV_GITHUB_FAST_PATH_URL";
 
-    /// Hide progress messages with non-deterministic order in tests.
-    #[attr_hidden]
-    #[attr_added_in("0.5.29")]
-    pub const UV_TEST_NO_CLI_PROGRESS: &'static str = "UV_TEST_NO_CLI_PROGRESS";
-
-    /// Used to mock the current timestamp for relative `--exclude-newer` times in tests.
-    /// Should be set to an RFC 3339 timestamp (e.g., `2025-11-21T12:00:00Z`).
-    #[attr_hidden]
-    #[attr_added_in("0.9.8")]
-    pub const UV_TEST_CURRENT_TIMESTAMP: &'static str = "UV_TEST_CURRENT_TIMESTAMP";
-
     /// `.env` files from which to load environment variables when executing `uv run` commands.
     #[attr_added_in("0.4.30")]
     pub const UV_ENV_FILE: &'static str = "UV_ENV_FILE";
@@ -1163,11 +1429,17 @@ impl EnvVars {
 
     /// The URL from which to download uv using the standalone installer and `self update` feature,
     /// in lieu of the default GitHub URL.
+    ///
+    /// This more-specific installer source takes precedence over
+    /// [`UV_ASTRAL_MIRROR_URL`](Self::UV_ASTRAL_MIRROR_URL) for `uv self update`.
     #[attr_added_in("0.5.0")]
     pub const UV_INSTALLER_GITHUB_BASE_URL: &'static str = "UV_INSTALLER_GITHUB_BASE_URL";
 
     /// The URL from which to download uv using the standalone installer and `self update` feature,
     /// in lieu of the default GitHub Enterprise URL.
+    ///
+    /// This more-specific installer source takes precedence over
+    /// [`UV_ASTRAL_MIRROR_URL`](Self::UV_ASTRAL_MIRROR_URL) for `uv self update`.
     #[attr_added_in("0.5.0")]
     pub const UV_INSTALLER_GHE_BASE_URL: &'static str = "UV_INSTALLER_GHE_BASE_URL";
 
@@ -1201,8 +1473,16 @@ impl EnvVars {
     #[attr_added_in("0.5.19")]
     pub const UV_GIT_LFS: &'static str = "UV_GIT_LFS";
 
+    /// Sets the soft open-file descriptor limit for commands executed by `uv run`.
+    ///
+    /// The limit is applied after uv prepares the environment and immediately before the command
+    /// is spawned. The hard open-file descriptor limit remains unchanged. If the limit cannot be
+    /// applied, uv exits with an error without running the command. Only supported on Unix.
+    #[attr_added_in("0.12.3")]
+    pub const UV_RUN_RLIMIT_NOFILE: &'static str = "UV_RUN_RLIMIT_NOFILE";
+
     /// Number of times that `uv run` has been recursively invoked. Used to guard against infinite
-    /// recursion, e.g., when `uv run`` is used in a script shebang.
+    /// recursion, e.g., when `uv run` is used in a script shebang.
     #[attr_hidden]
     #[attr_added_in("0.5.31")]
     pub const UV_RUN_RECURSION_DEPTH: &'static str = "UV_RUN_RECURSION_DEPTH";
@@ -1224,6 +1504,29 @@ impl EnvVars {
     #[attr_added_in("0.6.9")]
     pub const UV_CUDA_DRIVER_VERSION: &'static str = "UV_CUDA_DRIVER_VERSION";
 
+    // TODO(konsti): Unhide these NVIDIA provider overrides when wheel variants leave preview.
+    // TODO(konsti): Adopt clearer override names if the NVIDIA provider defines them upstream.
+    /// Override the CUDA user-mode driver version for the NVIDIA wheel variant provider
+    /// (e.g., `12.7`).
+    #[attr_hidden]
+    #[attr_added_in("0.13.6")]
+    pub const NV_VARIANT_PROVIDER_FORCE_CUDA_DRIVER_VERSION: &'static str =
+        "NV_VARIANT_PROVIDER_FORCE_CUDA_DRIVER_VERSION";
+
+    /// Override the GPU compute capability for the NVIDIA wheel variant provider (e.g., `8.9`).
+    #[attr_hidden]
+    #[attr_added_in("0.13.6")]
+    pub const NV_VARIANT_PROVIDER_FORCE_SM_ARCH: &'static str = "NV_VARIANT_PROVIDER_FORCE_SM_ARCH";
+
+    // TODO(konsti): Unhide this override once wheel variants leave preview and the upstream TPU
+    // provider settles on its final name.
+    /// Override TPU presence for the TPU wheel variant provider. The upstream provider treats
+    /// `true`, `1`, and `yes` (case-insensitive) as present and any other value as absent.
+    #[attr_hidden]
+    #[attr_added_in("0.13.8")]
+    pub const TPU_VARIANT_PROVIDER_FORCE_PRESENT: &'static str =
+        "TPU_VARIANT_PROVIDER_FORCE_PRESENT";
+
     /// The AMD GPU architecture to assume when inferring the PyTorch backend (e.g., `gfx1100`).
     #[attr_hidden]
     #[attr_added_in("0.7.14")]
@@ -1237,9 +1540,13 @@ impl EnvVars {
     #[attr_added_in("0.4.4")]
     pub const UV_PROJECT: &'static str = "UV_PROJECT";
 
+    /// Equivalent to the `--no-project` command-line argument.
+    #[attr_added_in("0.11.8")]
+    pub const UV_NO_PROJECT: &'static str = "UV_NO_PROJECT";
+
     /// Equivalent to the `--directory` command-line argument. `UV_WORKING_DIRECTORY` (added in
     /// v0.9.1) is also supported for backwards compatibility.
-    #[attr_added_in("next version")]
+    #[attr_added_in("0.9.14")]
     pub const UV_WORKING_DIR: &'static str = "UV_WORKING_DIR";
 
     /// Equivalent to the `--directory` command-line argument.
@@ -1272,13 +1579,11 @@ impl EnvVars {
     #[attr_added_in("0.9.26")]
     pub const UV_GCS_ENDPOINT_URL: &'static str = "UV_GCS_ENDPOINT_URL";
 
-    /// The URL of the pyx Simple API server.
-    #[attr_added_in("0.8.15")]
-    pub const PYX_API_URL: &'static str = "PYX_API_URL";
-
-    /// The domain of the pyx CDN.
-    #[attr_added_in("0.8.15")]
-    pub const PYX_CDN_DOMAIN: &'static str = "PYX_CDN_DOMAIN";
+    /// The URL to treat as an Azure Blob Storage endpoint. Requests to this endpoint will be signed
+    /// using Azure credentials from the default credential chain, including Azure CLI credentials
+    /// and workload identity.
+    #[attr_added_in("0.11.14")]
+    pub const UV_AZURE_ENDPOINT_URL: &'static str = "UV_AZURE_ENDPOINT_URL";
 
     /// The pyx API key (e.g., `sk-pyx-...`).
     #[attr_added_in("0.8.15")]
@@ -1297,10 +1602,6 @@ impl EnvVars {
     #[attr_hidden]
     #[attr_added_in("0.8.15")]
     pub const UV_AUTH_TOKEN: &'static str = "UV_AUTH_TOKEN";
-
-    /// Specifies the directory where uv stores pyx credentials.
-    #[attr_added_in("0.8.15")]
-    pub const PYX_CREDENTIALS_DIR: &'static str = "PYX_CREDENTIALS_DIR";
 
     /// The AWS region to use when signing S3 requests.
     #[attr_added_in("0.8.21")]

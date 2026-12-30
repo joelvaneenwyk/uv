@@ -134,7 +134,7 @@ fn locate_system_config_xdg(value: Option<&str>) -> Option<PathBuf> {
     let default = "/etc/xdg";
     let config_dirs = value.filter(|s| !s.is_empty()).unwrap_or(default);
 
-    for dir in config_dirs.split(':').take_while(|s| !s.is_empty()) {
+    for dir in config_dirs.split(':').filter(|s| !s.is_empty()) {
         let uv_toml_path = Path::new(dir).join("uv").join("uv.toml");
         if uv_toml_path.is_file() {
             return Some(uv_toml_path);
@@ -161,32 +161,31 @@ fn locate_system_config_windows(system_drive: impl AsRef<Path>) -> Option<PathBu
 ///
 /// On Windows, uses `%SYSTEMDRIVE%\ProgramData\uv\uv.toml`.
 pub fn system_config_file() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        env::var(EnvVars::SYSTEMDRIVE)
-            .ok()
-            .and_then(|system_drive| locate_system_config_windows(format!("{system_drive}\\")))
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Some(path) =
-            locate_system_config_xdg(env::var(EnvVars::XDG_CONFIG_DIRS).ok().as_deref())
-        {
-            return Some(path);
-        }
-
-        // Fallback to `/etc/uv/uv.toml` if `XDG_CONFIG_DIRS` is not set or no valid
-        // path is found.
-        let candidate = Path::new("/etc/uv/uv.toml");
-        match candidate.try_exists() {
-            Ok(true) => Some(candidate.to_path_buf()),
-            Ok(false) => None,
-            Err(err) => {
-                tracing::warn!("Failed to query system configuration file: {err}");
-                None
+    cfg_select! {
+        windows => {
+            env::var(EnvVars::SYSTEMDRIVE)
+                .ok()
+                .and_then(|system_drive| locate_system_config_windows(format!("{system_drive}\\")))
+        },
+        _ => {
+            if let Some(path) =
+                locate_system_config_xdg(env::var(EnvVars::XDG_CONFIG_DIRS).ok().as_deref())
+            {
+                return Some(path);
             }
-        }
+
+            // Fallback to `/etc/uv/uv.toml` if `XDG_CONFIG_DIRS` is not set or no valid
+            // path is found.
+            let candidate = Path::new("/etc/uv/uv.toml");
+            match candidate.try_exists() {
+                Ok(true) => Some(candidate.to_path_buf()),
+                Ok(false) => None,
+                Err(err) => {
+                    tracing::warn!("Failed to query system configuration file: {err}");
+                    None
+                }
+            }
+        },
     }
 }
 
@@ -200,6 +199,8 @@ mod test {
     use assert_fs::fixture::FixtureError;
     use assert_fs::prelude::*;
     use indoc::indoc;
+    #[cfg(not(windows))]
+    use test_case::test_case;
 
     #[test]
     #[cfg(not(windows))]
@@ -240,6 +241,44 @@ mod test {
             .unwrap(),
             first_config.path()
         );
+
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test_case(":first", "first"; "leading_empty_entry")]
+    #[test_case("missing::first", "first"; "empty_entry_between_paths")]
+    #[test_case("missing:::first", "first"; "two_empty_entries_between_paths")]
+    #[test_case("first:", "first"; "trailing_empty_entry")]
+    #[test_case("missing::first::", "first"; "inner_and_trailing_empty_entries")]
+    #[test_case(":first:second", "first"; "leading_empty_entry_with_precedence")]
+    #[test_case("missing::first:second", "first"; "missing_directory_and_empty_entry_with_precedence")]
+    #[test_case("first::second", "first"; "empty_entry_between_existing_paths")]
+    #[test_case("::first:::second::", "first"; "leading_inner_and_trailing_empty_entries")]
+    #[test_case("::second::first::", "second"; "reversed_search_order")]
+    fn test_locate_system_config_xdg_empty_entries(
+        search_path: &str,
+        expected_directory: &str,
+    ) -> Result<(), FixtureError> {
+        let context = assert_fs::TempDir::new()?;
+        let first = context.child("first").child("uv").child("uv.toml");
+        let second = context.child("second").child("uv").child("uv.toml");
+        first.write_str("")?;
+        second.write_str("")?;
+
+        let value = search_path
+            .split(':')
+            .map(|entry| {
+                if entry.is_empty() {
+                    String::new()
+                } else {
+                    context.join(entry).to_string_lossy().into_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(":");
+        let expected = context.join(expected_directory).join("uv").join("uv.toml");
+        assert_eq!(locate_system_config_xdg(Some(&value)), Some(expected));
 
         Ok(())
     }

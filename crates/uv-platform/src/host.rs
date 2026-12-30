@@ -7,7 +7,7 @@ use std::str::FromStr;
 /// The operating system type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OsType {
-    /// Linux, with the kernel type from `/proc/sys/kernel/ostype` (typically `"Linux"`).
+    /// Linux, with the kernel type from `uname` (typically `"Linux"`).
     Linux(String),
     /// macOS / Darwin.
     Darwin,
@@ -20,23 +20,15 @@ impl OsType {
     ///
     /// Returns `None` on unsupported platforms.
     pub fn from_env() -> Option<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            fs_err::read_to_string("/proc/sys/kernel/ostype")
-                .ok()
-                .map(|s| Self::Linux(s.trim().to_string()))
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Some(Self::Darwin)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            Some(Self::Windows)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            None
+        cfg_select! {
+            target_os = "linux" => {
+                let uname = rustix::system::uname();
+                let os_type = uname.sysname().to_str().ok()?;
+                Some(Self::Linux(os_type.to_string()))
+            },
+            target_os = "macos" => Some(Self::Darwin),
+            target_os = "windows" => Some(Self::Windows),
+            _ => None,
         }
     }
 }
@@ -70,25 +62,22 @@ impl OsRelease {
     ///
     /// Returns `None` on unsupported platforms or if the release cannot be read.
     pub fn from_env() -> Option<Self> {
-        #[cfg(unix)]
-        {
-            let uname = rustix::system::uname();
-            let release = uname.release().to_str().ok()?;
-            Some(Self::Unix(release.to_string()))
-        }
-        #[cfg(windows)]
-        {
-            let os_version = windows_version::OsVersion::current();
-            Some(Self::Windows {
-                major: os_version.major,
-                minor: os_version.minor,
-                build: os_version.build,
-                revision: windows_version::revision(),
-            })
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            None
+        cfg_select! {
+            unix => {
+                let uname = rustix::system::uname();
+                let release = uname.release().to_str().ok()?;
+                Some(Self::Unix(release.to_string()))
+            },
+            windows => {
+                let os_version = windows_version::OsVersion::current();
+                Some(Self::Windows {
+                    major: os_version.major,
+                    minor: os_version.minor,
+                    build: os_version.build,
+                    revision: windows_version::revision(),
+                })
+            },
+            _ => None,
         }
     }
 }
@@ -107,9 +96,38 @@ impl fmt::Display for OsRelease {
     }
 }
 
+/// A distribution identifier from the `ID` field in `os-release`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinuxDistributionId {
+    Alpine,
+    Debian,
+    Ubuntu,
+    Fedora,
+    Rocky,
+    AlmaLinux,
+    /// An unrecognized distribution identifier, preserved as written.
+    Other(String),
+}
+
+impl From<&str> for LinuxDistributionId {
+    fn from(id: &str) -> Self {
+        match id {
+            "alpine" => Self::Alpine,
+            "debian" => Self::Debian,
+            "ubuntu" => Self::Ubuntu,
+            "fedora" => Self::Fedora,
+            "rocky" => Self::Rocky,
+            "almalinux" => Self::AlmaLinux,
+            id => Self::Other(id.to_string()),
+        }
+    }
+}
+
 /// Parsed fields from `/etc/os-release`.
 #[derive(Debug, Clone, Default)]
 pub struct LinuxOsRelease {
+    /// Distribution identifier (e.g., [`LinuxDistributionId::Ubuntu`]).
+    pub id: Option<LinuxDistributionId>,
     /// Distribution name (e.g., `"Ubuntu"`).
     pub name: Option<String>,
     /// Version identifier (e.g., `"22.04"`).
@@ -125,16 +143,14 @@ impl LinuxOsRelease {
     ///
     /// Returns `None` on non-Linux platforms or if the file cannot be read.
     pub fn from_env() -> Option<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            let content = fs_err::read_to_string("/etc/os-release")
-                .or_else(|_| fs_err::read_to_string("/usr/lib/os-release"))
-                .ok()?;
-            Some(content.parse().unwrap())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
+        cfg_select! {
+            target_os = "linux" => {
+                let content = fs_err::read_to_string("/etc/os-release")
+                    .or_else(|_| fs_err::read_to_string("/usr/lib/os-release"))
+                    .ok()?;
+                Some(content.parse().unwrap())
+            },
+            _ => None,
         }
     }
 }
@@ -155,6 +171,7 @@ impl FromStr for LinuxOsRelease {
             };
             let value = unquote(value);
             match key {
+                "ID" => release.id = Some(LinuxDistributionId::from(value)),
                 "NAME" => release.name = Some(value.to_string()),
                 "VERSION_ID" => release.version_id = Some(value.to_string()),
                 "VERSION_CODENAME" => release.version_codename = Some(value.to_string()),
@@ -168,7 +185,7 @@ impl FromStr for LinuxOsRelease {
 /// Strip matching single or double quotes from a value.
 fn unquote(s: &str) -> &str {
     for quote in ['"', '\''] {
-        if let Some(inner) = s.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) {
+        if let Some(inner) = s.strip_circumfix(quote, quote) {
             return inner;
         }
     }
@@ -177,6 +194,8 @@ fn unquote(s: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use insta::assert_debug_snapshot;
 
     use super::*;
@@ -192,6 +211,9 @@ ID=ubuntu
         let release: LinuxOsRelease = contents.parse().unwrap();
         assert_debug_snapshot!(release, @r#"
         LinuxOsRelease {
+            id: Some(
+                Ubuntu,
+            ),
             name: Some(
                 "Ubuntu",
             ),
@@ -208,9 +230,19 @@ ID=ubuntu
     #[test]
     fn test_parse_os_release_empty() {
         let release: LinuxOsRelease = "".parse().unwrap();
+        assert_eq!(release.id, None);
         assert_eq!(release.name, None);
         assert_eq!(release.version_id, None);
         assert_eq!(release.version_codename, None);
+    }
+
+    #[test]
+    fn test_parse_os_release_unknown_id() {
+        let release: LinuxOsRelease = "ID='example'".parse().unwrap();
+        assert_eq!(
+            release.id,
+            Some(LinuxDistributionId::Other("example".to_string()))
+        );
     }
 
     #[test]
@@ -240,21 +272,22 @@ VERSION_ID=40
     fn test_os_type_returns_value() {
         let os_type =
             OsType::from_env().expect("OsType should be available on supported platforms");
-        #[cfg(target_os = "linux")]
-        assert!(matches!(os_type, OsType::Linux(_)));
-        #[cfg(target_os = "macos")]
-        assert_eq!(os_type, OsType::Darwin);
-        #[cfg(target_os = "windows")]
-        assert_eq!(os_type, OsType::Windows);
+        cfg_select! {
+            target_os = "linux" => { assert_matches!(os_type, OsType::Linux(_)); },
+            target_os = "macos" => { assert_eq!(os_type, OsType::Darwin); },
+            target_os = "windows" => { assert_eq!(os_type, OsType::Windows); },
+            _ => {},
+        }
     }
 
     #[test]
     fn test_os_release_returns_value() {
         let os_release =
             OsRelease::from_env().expect("OsRelease should be available on supported platforms");
-        #[cfg(unix)]
-        assert!(matches!(os_release, OsRelease::Unix(_)));
-        #[cfg(windows)]
-        assert!(matches!(os_release, OsRelease::Windows { .. }));
+        cfg_select! {
+            unix => { assert_matches!(os_release, OsRelease::Unix(_)); },
+            windows => { assert_matches!(os_release, OsRelease::Windows { .. }); },
+            _ => {},
+        }
     }
 }

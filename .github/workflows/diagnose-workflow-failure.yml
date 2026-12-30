@@ -1,0 +1,265 @@
+# Diagnose trusted workflow failures and report actionable problems without creating duplicates.
+name: "Diagnose workflow failure"
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "The failed workflow run ID"
+        required: true
+        type: string
+      head-sha:
+        description: "The failed workflow run head SHA"
+        required: false
+        type: string
+      # Keep the old name until cached dispatch policies expire.
+      head_sha:
+        description: "Legacy alias for head-sha"
+        required: false
+        type: string
+
+permissions: {}
+
+env:
+  MAX_FLAKE_RERUN_ATTEMPTS: "3"
+  UV_LOCKED: 1
+
+jobs:
+  diagnose:
+    if: >-
+      (github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev') &&
+      (inputs.head-sha || inputs.head_sha) &&
+      !(inputs.head-sha && inputs.head_sha)
+    permissions:
+      actions: read
+      contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
+      issues: read
+      pull-requests: read
+    uses: $/.github/workflows/codex-diagnose-workflow-failure.yml
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+    with:
+      run: ${{ inputs.run }}
+      head-sha: ${{ inputs.head-sha || inputs.head_sha }}
+
+  retry:
+    needs: diagnose
+    if: >-
+      needs.diagnose.outputs.result != '' &&
+      fromJSON(needs.diagnose.outputs.result).failure_kind == 'flaky'
+    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
+    environment:
+      name: automations
+      deployment: false
+    timeout-minutes: 5
+    concurrency:
+      group: workflow-failure-retry-${{ github.repository }}-${{ inputs.run }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write # for the workflow retry credential broker
+    steps:
+      - name: "Get workflow retry token"
+        id: token
+        uses: astral-sh/github-actions/simple-token-service@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
+        with:
+          exchange-url: ${{ secrets.STS_API_URL }}/exchange
+          audience: ${{ secrets.STS_API_URL }}
+          repository: ${{ github.repository }}
+          permissions: |
+            actions: write
+            pull_requests: read
+
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
+
+      - name: "Retry flaky workflow failures"
+        env:
+          DIAGNOSED_ATTEMPT: ${{ needs.diagnose.outputs.attempt }}
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          HEAD_SHA: ${{ inputs.head-sha || inputs.head_sha }}
+          RUN_ID: ${{ inputs.run }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
+            > "$RUNNER_TEMP/workflow-run.json"
+
+          run_attempt="$(jaq --raw-output '.run_attempt' "$RUNNER_TEMP/workflow-run.json")"
+          if [ "$run_attempt" != "$DIAGNOSED_ATTEMPT" ]; then
+            echo "The diagnosis is for a different attempt of this workflow run."
+            exit 0
+          fi
+          if [ "$run_attempt" -ge "$MAX_FLAKE_RERUN_ATTEMPTS" ]; then
+            echo "The workflow run has exhausted its automatic retry budget."
+            exit 0
+          fi
+
+          delay_seconds="$((60 * (1 << (run_attempt - 1)) + RANDOM % 20))"
+          echo "Waiting ${delay_seconds}s before retrying flaky workflow jobs."
+          sleep "$delay_seconds"
+
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
+            > "$RUNNER_TEMP/workflow-run.json"
+
+          if ! jaq --exit-status \
+            --arg head_sha "$HEAD_SHA" \
+            --argjson attempt "$run_attempt" '
+              .head_sha == $head_sha
+              and .status == "completed"
+              and (.conclusion | . == "failure" or . == "timed_out" or . == "startup_failure")
+              and .run_attempt == $attempt
+            ' "$RUNNER_TEMP/workflow-run.json" > /dev/null; then
+            echo "The workflow run changed or was already retried."
+            exit 0
+          fi
+
+          if [ "$(jaq --raw-output '.event' "$RUNNER_TEMP/workflow-run.json")" = "pull_request" ]; then
+            pull_request="$(jaq --raw-output '
+              if (.pull_requests | length) == 1 then .pull_requests[0].number else empty end
+            ' "$RUNNER_TEMP/workflow-run.json")"
+            if [ -z "$pull_request" ]; then
+              echo "The workflow run has no unique pull request to retry."
+              exit 0
+            fi
+
+            gh pr view "$pull_request" \
+              --repo "$GITHUB_REPOSITORY" \
+              --json state,headRefOid \
+              > "$RUNNER_TEMP/workflow-run-pull-request.json"
+            if ! jaq --exit-status --arg head_sha "$HEAD_SHA" '
+              .state == "OPEN" and .headRefOid == $head_sha
+            ' "$RUNNER_TEMP/workflow-run-pull-request.json" > /dev/null; then
+              echo "The pull request is closed or its head changed."
+              exit 0
+            fi
+          fi
+
+          gh run rerun "$RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --failed
+
+          {
+            printf '### Retried flaky workflow failures\n\n'
+            printf -- '- Workflow run: https://github.com/%s/actions/runs/%s\n' \
+              "$GITHUB_REPOSITORY" "$RUN_ID"
+            printf -- '- Attempt: %s of %s\n' "$((run_attempt + 1))" "$MAX_FLAKE_RERUN_ATTEMPTS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  report:
+    needs: diagnose
+    if: >-
+      needs.diagnose.outputs.result != '' &&
+      (fromJSON(needs.diagnose.outputs.result).decision == 'create' ||
+      fromJSON(needs.diagnose.outputs.result).decision == 'duplicate')
+    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
+    environment:
+      name: automations
+      deployment: false
+    timeout-minutes: 5
+    permissions:
+      id-token: write # for the credential broker
+    steps:
+      - name: "Get uv-dev issue token"
+        id: token
+        uses: astral-sh/github-actions/simple-token-service@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
+        with:
+          exchange-url: ${{ secrets.STS_API_URL }}/exchange
+          audience: ${{ secrets.STS_API_URL }}
+          repository: astral-sh/uv-dev
+          permissions: |
+            issues: write
+
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
+
+      - name: "Report workflow failure"
+        env:
+          DIAGNOSED_ATTEMPT: ${{ needs.diagnose.outputs.attempt }}
+          DIAGNOSIS: ${{ needs.diagnose.outputs.result }}
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          ISSUE_REPOSITORY: astral-sh/uv-dev
+          RUN_ID: ${{ inputs.run }}
+        run: |
+          printf '%s\n' "$DIAGNOSIS" > "$RUNNER_TEMP/diagnosis.json"
+
+          if ! [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "Invalid workflow run ID: $RUN_ID" >&2
+            exit 1
+          fi
+
+          if ! jaq --exit-status '
+            (.comment_note | type == "string")
+            and (.comment_note | test("@[A-Za-z0-9][A-Za-z0-9-]*") | not)
+          ' "$RUNNER_TEMP/diagnosis.json" > /dev/null; then
+            echo "The workflow failure comment note is invalid or contains a user mention; refusing to comment." >&2
+            exit 1
+          fi
+
+          run_url="https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$DIAGNOSED_ATTEMPT"
+          jaq --raw-output --arg run_url "$run_url" '
+            "Another workflow run encountered this failure: " + $run_url
+            + (if (.comment_note | length) > 0 then "\n\n" + .comment_note else "" end)
+          ' "$RUNNER_TEMP/diagnosis.json" > "$RUNNER_TEMP/comment.md"
+
+          if [ "$(jaq -r '.decision' "$RUNNER_TEMP/diagnosis.json")" = "duplicate" ]; then
+            duplicate_issue="$(jaq -r --arg repository "$ISSUE_REPOSITORY" '
+              [
+                .related.items[]
+                | select(
+                    .kind == "issue"
+                    and .state == "open"
+                    and .number > 0
+                    and .url == ("https://github.com/" + $repository + "/issues/" + (.number | tostring))
+                  )
+              ][0].number // empty
+            ' "$RUNNER_TEMP/diagnosis.json")"
+            if [ -z "$duplicate_issue" ]; then
+              echo "No open issue in $ISSUE_REPOSITORY tracks this workflow failure."
+              exit 0
+            fi
+
+            gh issue comment "$duplicate_issue" \
+              --repo "$ISSUE_REPOSITORY" \
+              --body-file "$RUNNER_TEMP/comment.md"
+            exit 0
+          fi
+
+          if ! jaq --exit-status '
+            .decision == "create"
+            and (.issue.title | type == "string" and length > 0)
+            and (.issue.body | type == "string" and length > 0)
+            and (.issue.label | . == "bug" or . == "internal:ci" or . == "internal:ci-flake")
+            and (.issue.body | test("@[A-Za-z0-9][A-Za-z0-9-]*") | not)
+          ' "$RUNNER_TEMP/diagnosis.json" > /dev/null; then
+            echo "The workflow failure diagnosis is invalid or contains a user mention; refusing to open an issue." >&2
+            exit 1
+          fi
+
+          issue_title="$(jaq -r '.issue.title' "$RUNNER_TEMP/diagnosis.json")"
+          issue_label="$(jaq -r '.issue.label' "$RUNNER_TEMP/diagnosis.json")"
+          jaq -r '.issue.body' "$RUNNER_TEMP/diagnosis.json" > "$RUNNER_TEMP/issue.md"
+
+          gh issue list \
+            --repo "$ISSUE_REPOSITORY" \
+            --state all \
+            --search "$issue_title in:title" \
+            --limit 100 \
+            --json number,title,url \
+            > "$RUNNER_TEMP/existing-issues.json"
+          existing_issue="$(jaq -r --arg title "$issue_title" \
+            '[.[] | select(.title == $title)][0].number // empty' \
+            "$RUNNER_TEMP/existing-issues.json")"
+          if [ -n "$existing_issue" ]; then
+            gh issue comment "$existing_issue" \
+              --repo "$ISSUE_REPOSITORY" \
+              --body-file "$RUNNER_TEMP/comment.md"
+            exit 0
+          fi
+
+          gh issue create \
+            --repo "$ISSUE_REPOSITORY" \
+            --title "$issue_title" \
+            --body-file "$RUNNER_TEMP/issue.md" \
+            --label "$issue_label"

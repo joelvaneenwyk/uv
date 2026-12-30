@@ -47,6 +47,11 @@ Additionally, a specific system Python interpreter can be requested with:
 - `<executable-name>` (e.g., `mypython3`)
 - `<install-dir>` (e.g., `/some/environment/`)
 
+Use [`UV_PYTHON_ARCH`](../reference/environment.md#uv_python_arch) to select an architecture
+independently of the Python version. For example, setting `UV_PYTHON_ARCH=x86_64` makes `uv sync`
+use an `x86_64` interpreter while honoring the project's Python version request. A request that
+includes an architecture or names an interpreter executable takes precedence.
+
 By default, uv will automatically download Python versions if they cannot be found on the system.
 This behavior can be
 [disabled with the `python-downloads` option](#disabling-automatic-python-downloads).
@@ -59,10 +64,10 @@ check the user-level configuration directory. Any of the request formats describ
 used, though use of a version number is recommended for interoperability with other tools.
 
 A `.python-version` file can be created in the current directory with the
-[`uv python pin`](../reference/cli.md/#uv-python-pin) command.
+[`uv python pin`](../reference/cli.md#uv-python-pin) command.
 
 A global `.python-version` file can be created in the user configuration directory with the
-[`uv python pin --global`](../reference/cli.md/#uv-python-pin) command.
+[`uv python pin --global`](../reference/cli.md#uv-python-pin) command.
 
 Discovery of `.python-version` files can be disabled with `--no-config`.
 
@@ -119,7 +124,7 @@ present, uv will install all the Python versions listed in the file.
 !!! important
 
     The available Python versions are frozen for each uv release. To install new Python versions,
-    you may need upgrade uv.
+    you may need to upgrade uv.
 
 See the [storage documentation](../reference/storage.md#python-versions) for details about where
 installed Python versions are stored.
@@ -338,8 +343,8 @@ selection. The GIL-enabled build of Python will still be preferred, e.g., when p
 installation with `uv python install 3.14`. However, e.g., if a free-threaded interpreter comes
 before a GIL-enabled build on the `PATH`, it will be used.
 
-If both free-threaded and GIL-enabled Python versions are available on the system, and want to
-require the use of the GIL-enabled variant in a project, you can use the `+gil` variant specifier.
+If both free-threaded and GIL-enabled Python versions are available on the system, you can use the
+`+gil` variant specifier to require the GIL-enabled variant in a project.
 
 ## Debug Python variants
 
@@ -440,14 +445,14 @@ supported formats.
 
 ## Managed Python distributions
 
-uv supports downloading and installing CPython, PyPy, and Pyodide distributions.
+uv supports downloading and installing CPython, PyPy, GraalPy, and Pyodide distributions.
 
 ### CPython distributions
 
 As Python does not publish official distributable CPython binaries, uv instead uses pre-built
 distributions from the Astral
 [`python-build-standalone`](https://github.com/astral-sh/python-build-standalone) project.
-`python-build-standalone` is also is used in many other Python projects, like
+`python-build-standalone` is also used in many other Python projects, like
 [Mise](https://mise.jdx.dev/lang/python.html) and
 [bazelbuild/rules_python](https://github.com/bazelbuild/rules_python).
 
@@ -463,7 +468,7 @@ documentation for details.
 
 !!! note
 
-    PyPy versions lag behind CPython and currently only supports Python versions up to 3.11
+    PyPy versions lag behind CPython and currently only support Python versions up to 3.11.
 
 PyPy distributions are provided by the [PyPy project](https://pypy.org).
 
@@ -482,6 +487,10 @@ It's possible to use x86_64 uv on aarch64, and also possible to use an x86_64 Py
 aarch64. Either uv binary can use either Python interpreter, but a Python interpreter needs packages
 for its architecture, either all x86_64 or all aarch64.
 
+To force use of emulated `x86_64` Python, set
+[`UV_PYTHON_ARCH`](../reference/environment.md#uv_python_arch) to `x86_64` or
+[request an explicit architecture](#requesting-a-version), e.g., `cpython-3.14-windows-x86_64`.
+
 ## Registration in the Windows registry
 
 On Windows, installation of managed Python versions will register them with the Windows registry as
@@ -499,39 +508,20 @@ registry entries.
 
 ## Windows Python launchers
 
-On Windows, virtual environments contain Python launchers — small `.exe` files that act as entry
-points for the Python interpreter. There are two types of launchers, distinguished by their
-[PE subsystem](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#windows-subsystem):
-
-- **Console launchers** (`python.exe`): Use the `CONSOLE` subsystem and allocate or attach to a
-  console window. These are used for command-line scripts and interactive Python sessions.
-- **GUI launchers** (`pythonw.exe`): Use the `WINDOWS` (GUI) subsystem and run without creating or
-  attaching to a console window. These are used for GUI applications, background tasks, scheduled
-  jobs, and silent utility scripts.
-
-For CPython and PyPy virtual environments, `uv venv` produces both `python.exe` and `pythonw.exe`
-in the `Scripts` directory. The `pythonw.exe` launcher uses the GUI subsystem and targets the
-base installation's `pythonw.exe`, so that running scripts with it does not flash a console window:
+On Windows, use `python.exe` for command-line programs and `pythonw.exe` for applications that
+should run without a console window. For example, to run a GUI application in a CPython virtual
+environment:
 
 ```pwsh-session
 PS> uv venv
 PS> .venv\Scripts\pythonw.exe my_gui_app.py
 ```
 
-!!! note
+For a managed CPython environment that tracks patch upgrades, uv creates a windowed launcher
+that targets the installation's `pythonw.exe`. The free-threaded `pythonw3.<minor>t.exe` launcher
+uses the same target. Some interpreters, such as Pyodide, have no windowed launcher.
 
-    Some implementations do not include `pythonw.exe`. For example, Pyodide virtual environments
-    only contain `python.exe`. GraalPy virtual environments similarly may not include a GUI launcher.
-
-### GUI script entrypoints
-
-When installing Python packages that declare GUI script entrypoints (e.g., via `[project.gui-scripts]`
-in `pyproject.toml`), uv creates launchers that use the GUI subsystem and invoke `pythonw.exe`. This
-means GUI applications installed as packages will also run without a console window.
-
-Scripts with a `#!pythonw` shebang are likewise detected and installed with the GUI subsystem.
-
-!!! tip
-
-    Use `pythonw.exe` when running GUI applications (e.g., tkinter, PyQt), background services,
-    or scheduled tasks where a console window would be undesirable.
+When installing a `[project.gui-scripts]` entry point on Windows, uv creates a GUI launcher and
+looks for a windowed interpreter next to the selected Python executable. The same lookup applies
+when rewriting a wheel script's `#!pythonw` shebang. If the windowed interpreter is missing, uv
+warns and uses the original executable, which may open a console window.

@@ -7,7 +7,7 @@ use serde::de::IntoDeserializer;
 use tracing::instrument;
 
 use uv_normalize::{ExtraName, PackageName};
-use uv_pep440::Version;
+use uv_pep440::{Version, VersionSpecifiers};
 
 use crate::MetadataError;
 
@@ -27,6 +27,31 @@ impl PyProjectToml {
         let pyproject_toml = Self::deserialize(pyproject_toml.into_deserializer())
             .map_err(MetadataError::InvalidPyprojectTomlSchema)?;
         Ok(pyproject_toml)
+    }
+
+    /// Extract static `requires-python` metadata from a PEP 621 project.
+    ///
+    /// Unlike [`crate::ResolutionMetadata::parse_pyproject_toml`], this does not require static
+    /// project version or dependency metadata.
+    pub fn requires_python(&self) -> Result<Option<VersionSpecifiers>, MetadataError> {
+        let project = self
+            .project
+            .as_ref()
+            .ok_or(MetadataError::FieldNotFound("project"))?;
+
+        if project
+            .dynamic
+            .as_ref()
+            .is_some_and(|dynamic| dynamic.iter().any(|field| field == "requires-python"))
+        {
+            return Err(MetadataError::DynamicField("requires-python"));
+        }
+
+        Ok(project
+            .requires_python
+            .as_deref()
+            .map(VersionSpecifiers::from_str)
+            .transpose()?)
     }
 }
 
@@ -91,4 +116,49 @@ pub struct Tool {
 #[serde(rename_all = "kebab-case")]
 pub struct ToolPoetry {
     pub name: Option<PackageName>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::PyProjectToml;
+    use crate::MetadataError;
+
+    #[test]
+    fn requires_python_allows_unrelated_dynamic_metadata() {
+        let pyproject_toml = PyProjectToml::from_toml(
+            r#"
+            [project]
+            name = "example"
+            requires-python = ">=3.11,<3.13"
+            dynamic = ["version", "dependencies"]
+            "#,
+            "pyproject.toml",
+        )
+        .unwrap();
+
+        assert_eq!(
+            pyproject_toml.requires_python().unwrap(),
+            Some(">=3.11,<3.13".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn requires_python_rejects_dynamic_field() {
+        let pyproject_toml = PyProjectToml::from_toml(
+            r#"
+            [project]
+            name = "example"
+            dynamic = ["requires-python"]
+            "#,
+            "pyproject.toml",
+        )
+        .unwrap();
+
+        assert_matches!(
+            pyproject_toml.requires_python(),
+            Err(MetadataError::DynamicField("requires-python"))
+        );
+    }
 }

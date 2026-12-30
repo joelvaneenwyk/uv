@@ -1,37 +1,84 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use http::{HeaderValue, StatusCode};
+use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
-use url::Url;
 
-use uv_auth::{AuthPolicy, Credentials};
-use uv_redacted::DisplaySafeUrl;
+use uv_auth::{AuthPolicy, Credentials, CredentialsFromUrlError};
+use uv_normalize::PackageName;
+use uv_pypi_types::HashAlgorithm;
+use uv_redacted::SafeUrl;
+use uv_redacted::policy::Stripped;
 use uv_small_str::SmallString;
 
+use crate::exclude_newer::ExcludeNewerOverride;
 use crate::index_name::{IndexName, IndexNameError};
 use crate::origin::Origin;
-use crate::{IndexStatusCodeStrategy, IndexUrl, IndexUrlError, SerializableStatusCode};
+use crate::{
+    IndexStatusCodeStrategy, IndexUrl, IndexUrlError, ProxyIndexUpstream, SerializableStatusCode,
+};
+
+/// HTTP status and cache policies borrowed from a package index.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IndexRequestPolicy<'a> {
+    index: Option<&'a Index>,
+}
+
+impl<'a> IndexRequestPolicy<'a> {
+    /// Return the status codes that let a search continue to the next index.
+    pub fn status_code_strategy(&self) -> IndexStatusCodeStrategy<'a> {
+        let Some(index) = self.index else {
+            return IndexStatusCodeStrategy::Default;
+        };
+        match index.ignore_error_codes.as_deref() {
+            Some(status_codes) => {
+                IndexStatusCodeStrategy::IgnoreConfiguredErrorCodes { status_codes }
+            }
+            None => IndexStatusCodeStrategy::from_index_url(index.raw_url()),
+        }
+    }
+
+    /// Return whether this status code is explicitly ignored, excluding built-in defaults.
+    pub fn ignores_error_code(&self, status_code: StatusCode) -> bool {
+        self.status_code_strategy()
+            .explicitly_ignores_error_code(status_code)
+    }
+
+    /// Return the cache control header for Simple API requests.
+    pub fn simple_api_cache_control(&self) -> Option<HeaderValue> {
+        self.index?.cache_control.as_ref()?.api.clone()
+    }
+
+    /// Return the cache control header for artifact downloads, including index-specific defaults.
+    pub fn artifact_cache_control(&self) -> Option<HeaderValue> {
+        let index = self.index?;
+        self.configured_files_cache_control()
+            .or_else(|| IndexCacheControl::artifact_cache_control(index.raw_url()))
+    }
+
+    /// Return the file cache control header only when the user configured it.
+    pub fn configured_files_cache_control(&self) -> Option<HeaderValue> {
+        self.index?.cache_control.as_ref()?.files.clone()
+    }
+}
 
 /// Cache control configuration for an index.
-#[derive(Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd, Default)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "kebab-case")]
 pub struct IndexCacheControl {
     /// Cache control header for Simple API requests.
-    pub api: Option<SmallString>,
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<String>"))]
+    pub(crate) api: Option<HeaderValue>,
     /// Cache control header for file downloads.
-    pub files: Option<SmallString>,
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<String>"))]
+    pub(crate) files: Option<HeaderValue>,
 }
 
 impl IndexCacheControl {
-    /// Return the default Simple API cache control headers for the given index URL, if applicable.
-    pub fn simple_api_cache_control(_url: &Url) -> Option<&'static str> {
-        None
-    }
-
     /// Return the default files cache control headers for the given index URL, if applicable.
-    pub fn artifact_cache_control(url: &Url) -> Option<&'static str> {
+    fn artifact_cache_control(url: &SafeUrl) -> Option<HeaderValue> {
         let dominated_by_pytorch_or_nvidia = url.host_str().is_some_and(|host| {
             host.eq_ignore_ascii_case("download.pytorch.org")
                 || host.eq_ignore_ascii_case("pypi.nvidia.com")
@@ -44,10 +91,80 @@ impl IndexCacheControl {
             // See: https://github.com/pytorch/pytorch/pull/149218
             //
             // The same issue applies to files hosted on `pypi.nvidia.com`.
-            Some("max-age=365000000, immutable, public")
+            Some(HeaderValue::from_static(
+                "max-age=365000000, immutable, public",
+            ))
         } else {
             None
         }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct IndexCacheControlRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<&'a str>,
+}
+
+impl Serialize for IndexCacheControl {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        IndexCacheControlRef {
+            api: self.api.as_ref().map(|api| {
+                api.to_str()
+                    .expect("cache-control.api is always parsed from a string")
+            }),
+            files: self.files.as_ref().map(|files| {
+                files
+                    .to_str()
+                    .expect("cache-control.files is always parsed from a string")
+            }),
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct IndexCacheControlWire {
+    api: Option<SmallString>,
+    files: Option<SmallString>,
+}
+
+impl<'de> Deserialize<'de> for IndexCacheControl {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = IndexCacheControlWire::deserialize(deserializer)?;
+
+        let api = wire
+            .api
+            .map(|api| {
+                HeaderValue::from_str(api.as_ref()).map_err(|_| {
+                    serde::de::Error::custom(
+                        "`cache-control.api` must be a valid HTTP header value",
+                    )
+                })
+            })
+            .transpose()?;
+        let files = wire
+            .files
+            .map(|files| {
+                HeaderValue::from_str(files.as_ref()).map_err(|_| {
+                    serde::de::Error::custom(
+                        "`cache-control.files` must be a valid HTTP header value",
+                    )
+                })
+            })
+            .transpose()?;
+
+        Ok(Self { api, files })
     }
 }
 
@@ -63,7 +180,7 @@ pub struct Index {
     /// ```toml
     /// [[tool.uv.index]]
     /// name = "pytorch"
-    /// url = "https://download.pytorch.org/whl/cu121"
+    /// url = "https://download.pytorch.org/whl/cu130"
     ///
     /// [tool.uv.sources]
     /// torch = { index = "pytorch" }
@@ -73,6 +190,15 @@ pub struct Index {
     ///
     /// Expects to receive a URL (e.g., `https://pypi.org/simple`) or a local path.
     pub url: IndexUrl,
+    /// The URL prefix from which this index serves package files.
+    ///
+    /// When this index is proxied, uv uses its `artifact-base-url` and the proxy's
+    /// `artifact-base-url` to download packages without changing the URLs recorded in the
+    /// lockfile.
+    ///
+    /// PyPI defaults to `https://files.pythonhosted.org/packages/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_base_url: Option<SafeUrl<Stripped>>,
     /// Mark the index as explicit.
     ///
     /// Explicit indexes will _only_ be used when explicitly requested via a `[tool.uv.sources]`
@@ -81,7 +207,7 @@ pub struct Index {
     /// ```toml
     /// [[tool.uv.index]]
     /// name = "pytorch"
-    /// url = "https://download.pytorch.org/whl/cu121"
+    /// url = "https://download.pytorch.org/whl/cu130"
     /// explicit = true
     ///
     /// [tool.uv.sources]
@@ -122,7 +248,7 @@ pub struct Index {
     /// url = "https://pypi.org/simple"
     /// publish-url = "https://upload.pypi.org/legacy/"
     /// ```
-    pub publish_url: Option<DisplaySafeUrl>,
+    pub publish_url: Option<SafeUrl<Stripped>>,
     /// When uv should use authentication for requests to the index.
     ///
     /// ```toml
@@ -133,8 +259,8 @@ pub struct Index {
     /// ```
     #[serde(default)]
     pub authenticate: AuthPolicy,
-    /// Status codes that uv should ignore when deciding whether
-    /// to continue searching in the next index after a failure.
+    /// Status codes that uv should ignore when deciding whether to continue resolution after a
+    /// request to this index fails.
     ///
     /// ```toml
     /// [[tool.uv.index]]
@@ -144,6 +270,21 @@ pub struct Index {
     /// ```
     #[serde(default)]
     pub ignore_error_codes: Option<Vec<SerializableStatusCode>>,
+    /// Ignore the file sizes advertised by this index.
+    ///
+    /// By default, uv uses the size advertised by the index or recorded in
+    /// `uv.lock` to limit wheel and source distribution downloads. Set this to
+    /// `true` to disable the limit for this index and omit the sizes when
+    /// generating `pylock.toml`. Hash verification is unaffected.
+    ///
+    /// ```toml
+    /// [[tool.uv.index]]
+    /// name = "internal"
+    /// url = "https://internal.example.com/simple"
+    /// ignore-file-sizes = true
+    /// ```
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_file_sizes: bool,
     /// Cache control configuration for this index.
     ///
     /// When set, these headers will override the server's cache control headers
@@ -157,6 +298,116 @@ pub struct Index {
     /// ```
     #[serde(default)]
     pub cache_control: Option<IndexCacheControl>,
+    /// The hash algorithm that must be used for distributions resolved from this index.
+    ///
+    /// If a distribution does not advertise a hash using this algorithm, lockfile generation
+    /// will fail.
+    ///
+    /// This option is in preview and may change in any future release.
+    ///
+    /// ```toml
+    /// [[tool.uv.index]]
+    /// name = "my-index"
+    /// url = "https://<omitted>/simple"
+    /// hash-algorithm = "sha256"
+    /// ```
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_algorithm: Option<IndexHashAlgorithm>,
+    /// An index-specific `exclude-newer` cutoff.
+    ///
+    /// Accepts the same date, timestamp, and duration values as the global `exclude-newer`
+    /// setting. Set this to `false` to disable `exclude-newer` for this index entirely.
+    ///
+    /// When set to a value, packages resolved from this index will use that cutoff instead of the
+    /// globally-specified value, unless a package-specific `exclude-newer-package` override is
+    /// present.
+    ///
+    /// This option is in preview and may change in any future release.
+    ///
+    /// ```toml
+    /// [tool.uv]
+    /// exclude-newer = "2025-01-01T00:00:00Z"
+    ///
+    /// [[tool.uv.index]]
+    /// name = "internal"
+    /// url = "https://internal.example.com/simple"
+    /// exclude-newer = "7 days"
+    /// ```
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(with = "ExcludeNewerOverride"))]
+    pub exclude_newer: Option<ExcludeNewerOverride>,
+    /// Package-specific cutoffs for distributions resolved from this index.
+    ///
+    /// For each package, accepts the same date, timestamp, and duration values as the global
+    /// `exclude-newer` setting. Set a package's value to `false` to disable `exclude-newer` for that
+    /// package on this index.
+    ///
+    /// These override the index's `exclude-newer` value and the global cutoff. Top-level
+    /// `exclude-newer-package` settings take precedence over these overrides.
+    ///
+    /// This option is in preview and may change in any future release.
+    ///
+    /// ```toml
+    /// [[tool.uv.index]]
+    /// name = "internal"
+    /// url = "https://internal.example.com/simple"
+    /// exclude-newer = "7 days"
+    /// exclude-newer-package = { example = false }
+    /// ```
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exclude_newer_package: BTreeMap<PackageName, ExcludeNewerOverride>,
+}
+
+/// A proxy for a package index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ProxyIndex {
+    /// The proxy's name, used for credential lookup.
+    pub name: Option<IndexName>,
+    /// The proxy's Simple API endpoint.
+    pub url: IndexUrl,
+    /// The upstream index's name or Simple API URL.
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
+    pub proxy_for: ProxyIndexUpstream,
+    /// The URL prefix under which the proxy serves package files.
+    pub artifact_base_url: SafeUrl<Stripped>,
+    /// When to authenticate requests to the proxy's Simple API.
+    #[serde(default)]
+    pub authenticate: AuthPolicy,
+    /// HTTP status codes to ignore when querying the proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_error_codes: Option<Vec<SerializableStatusCode>>,
+    /// Cache control headers for the proxy's Simple API and package files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<IndexCacheControl>,
+}
+
+impl ProxyIndex {
+    /// Create a proxy for an upstream index.
+    pub fn new(
+        url: IndexUrl,
+        proxy_for: ProxyIndexUpstream,
+        artifact_base_url: SafeUrl<Stripped>,
+    ) -> Self {
+        Self {
+            name: None,
+            url,
+            proxy_for,
+            artifact_base_url,
+            authenticate: AuthPolicy::default(),
+            ignore_error_codes: None,
+            cache_control: None,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+#[error("Failed to parse credentials in index URL: {url}")]
+pub struct IndexCredentialsError {
+    url: SafeUrl,
+    #[source]
+    source: CredentialsFromUrlError,
 }
 
 impl PartialEq for Index {
@@ -164,6 +415,7 @@ impl PartialEq for Index {
         let Self {
             name,
             url,
+            artifact_base_url,
             explicit,
             default,
             origin: _,
@@ -171,17 +423,26 @@ impl PartialEq for Index {
             publish_url,
             authenticate,
             ignore_error_codes,
+            ignore_file_sizes,
             cache_control,
+            hash_algorithm,
+            exclude_newer,
+            exclude_newer_package,
         } = self;
         *url == other.url
             && *name == other.name
+            && *artifact_base_url == other.artifact_base_url
             && *explicit == other.explicit
             && *default == other.default
             && *format == other.format
             && *publish_url == other.publish_url
             && *authenticate == other.authenticate
             && *ignore_error_codes == other.ignore_error_codes
+            && *ignore_file_sizes == other.ignore_file_sizes
             && *cache_control == other.cache_control
+            && *hash_algorithm == other.hash_algorithm
+            && *exclude_newer == other.exclude_newer
+            && *exclude_newer_package == other.exclude_newer_package
     }
 }
 
@@ -198,6 +459,7 @@ impl Ord for Index {
         let Self {
             name,
             url,
+            artifact_base_url,
             explicit,
             default,
             origin: _,
@@ -205,17 +467,26 @@ impl Ord for Index {
             publish_url,
             authenticate,
             ignore_error_codes,
+            ignore_file_sizes,
             cache_control,
+            hash_algorithm,
+            exclude_newer,
+            exclude_newer_package,
         } = self;
         url.cmp(&other.url)
             .then_with(|| name.cmp(&other.name))
+            .then_with(|| artifact_base_url.cmp(&other.artifact_base_url))
             .then_with(|| explicit.cmp(&other.explicit))
             .then_with(|| default.cmp(&other.default))
             .then_with(|| format.cmp(&other.format))
             .then_with(|| publish_url.cmp(&other.publish_url))
             .then_with(|| authenticate.cmp(&other.authenticate))
             .then_with(|| ignore_error_codes.cmp(&other.ignore_error_codes))
+            .then_with(|| ignore_file_sizes.cmp(&other.ignore_file_sizes))
             .then_with(|| cache_control.cmp(&other.cache_control))
+            .then_with(|| hash_algorithm.cmp(&other.hash_algorithm))
+            .then_with(|| exclude_newer.cmp(&other.exclude_newer))
+            .then_with(|| exclude_newer_package.cmp(&other.exclude_newer_package))
     }
 }
 
@@ -224,6 +495,7 @@ impl std::hash::Hash for Index {
         let Self {
             name,
             url,
+            artifact_base_url,
             explicit,
             default,
             origin: _,
@@ -231,17 +503,26 @@ impl std::hash::Hash for Index {
             publish_url,
             authenticate,
             ignore_error_codes,
+            ignore_file_sizes,
             cache_control,
+            hash_algorithm,
+            exclude_newer,
+            exclude_newer_package,
         } = self;
         url.hash(state);
         name.hash(state);
+        artifact_base_url.hash(state);
         explicit.hash(state);
         default.hash(state);
         format.hash(state);
         publish_url.hash(state);
         authenticate.hash(state);
         ignore_error_codes.hash(state);
+        ignore_file_sizes.hash(state);
         cache_control.hash(state);
+        hash_algorithm.hash(state);
+        exclude_newer.hash(state);
+        exclude_newer_package.hash(state);
     }
 }
 
@@ -268,12 +549,50 @@ pub enum IndexFormat {
     Flat,
 }
 
+/// A hash algorithm that can be required for distributions resolved from an index.
+#[derive(
+    Debug, Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum IndexHashAlgorithm {
+    Md5,
+    Sha256,
+    Sha384,
+    Sha512,
+    Blake2b,
+}
+
+impl From<IndexHashAlgorithm> for HashAlgorithm {
+    fn from(value: IndexHashAlgorithm) -> Self {
+        match value {
+            IndexHashAlgorithm::Md5 => Self::Md5,
+            IndexHashAlgorithm::Sha256 => Self::Sha256,
+            IndexHashAlgorithm::Sha384 => Self::Sha384,
+            IndexHashAlgorithm::Sha512 => Self::Sha512,
+            IndexHashAlgorithm::Blake2b => Self::Blake2b256,
+        }
+    }
+}
+
 impl Index {
+    /// A default that carries only a URL can select its upstream without losing a
+    /// name, credentials, or index-specific policy. Equality ignores the origin.
+    pub fn is_bare_default(&self) -> bool {
+        self.default
+            && self.raw_url().username().is_empty()
+            && self.raw_url().password().is_none()
+            && self.raw_url().query().is_none()
+            && self.raw_url().fragment().is_none()
+            && *self == Self::from_index_url(self.url.clone())
+    }
+
     /// Initialize an [`Index`] from a pip-style `--index-url`.
     pub fn from_index_url(url: IndexUrl) -> Self {
         Self {
             url,
             name: None,
+            artifact_base_url: None,
             explicit: false,
             default: true,
             origin: None,
@@ -281,7 +600,11 @@ impl Index {
             publish_url: None,
             authenticate: AuthPolicy::default(),
             ignore_error_codes: None,
+            ignore_file_sizes: false,
             cache_control: None,
+            hash_algorithm: None,
+            exclude_newer: None,
+            exclude_newer_package: BTreeMap::new(),
         }
     }
 
@@ -290,6 +613,7 @@ impl Index {
         Self {
             url,
             name: None,
+            artifact_base_url: None,
             explicit: false,
             default: false,
             origin: None,
@@ -297,7 +621,11 @@ impl Index {
             publish_url: None,
             authenticate: AuthPolicy::default(),
             ignore_error_codes: None,
+            ignore_file_sizes: false,
             cache_control: None,
+            hash_algorithm: None,
+            exclude_newer: None,
+            exclude_newer_package: BTreeMap::new(),
         }
     }
 
@@ -306,6 +634,7 @@ impl Index {
         Self {
             url,
             name: None,
+            artifact_base_url: None,
             explicit: false,
             default: false,
             origin: None,
@@ -313,7 +642,11 @@ impl Index {
             publish_url: None,
             authenticate: AuthPolicy::default(),
             ignore_error_codes: None,
+            ignore_file_sizes: false,
             cache_control: None,
+            hash_algorithm: None,
+            exclude_newer: None,
+            exclude_newer_package: BTreeMap::new(),
         }
     }
 
@@ -329,21 +662,16 @@ impl Index {
         &self.url
     }
 
-    /// Consume the [`Index`] and return the [`IndexUrl`].
-    pub fn into_url(self) -> IndexUrl {
-        self.url
-    }
-
-    /// Return the raw [`Url`] of the index.
-    pub fn raw_url(&self) -> &DisplaySafeUrl {
+    /// Return the underlying [`SafeUrl`] of the index.
+    pub fn raw_url(&self) -> &SafeUrl {
         self.url.url()
     }
 
-    /// Return the root [`Url`] of the index, if applicable.
+    /// Return the root [`SafeUrl`] of the index, if applicable.
     ///
     /// For indexes with a `/simple` endpoint, this is simply the URL with the final segment
     /// removed. This is useful, e.g., for credential propagation to other endpoints on the index.
-    pub fn root_url(&self) -> Option<DisplaySafeUrl> {
+    pub fn root_url(&self) -> Option<SafeUrl> {
         self.url.root()
     }
 
@@ -353,68 +681,55 @@ impl Index {
     /// are stripped from the stored URL.
     #[must_use]
     pub fn with_promoted_auth_policy(mut self) -> Self {
-        if matches!(self.authenticate, AuthPolicy::Auto) && self.credentials().is_some() {
+        if matches!(self.authenticate, AuthPolicy::Auto) && self.has_credentials() {
             self.authenticate = AuthPolicy::Always;
         }
         self
     }
 
+    /// Return whether credentials are configured for the index.
+    ///
+    /// This only checks for the presence of credentials. It intentionally avoids decoding URL
+    /// credentials, since this is used to preserve the authentication policy after credentials are
+    /// removed from the stored URL; parsing errors are reported when the credentials are retrieved.
+    fn has_credentials(&self) -> bool {
+        self.name
+            .as_ref()
+            .is_some_and(|name| Credentials::from_env(name.to_env_var()).is_some())
+            || !self.raw_url().username().is_empty()
+            || self.raw_url().password().is_some()
+    }
+
     /// Retrieve the credentials for the index, either from the environment, or from the URL itself.
-    pub fn credentials(&self) -> Option<Credentials> {
-        // If the index is named, and credentials are provided via the environment, prefer those.
-        if let Some(name) = self.name.as_ref() {
-            if let Some(credentials) = Credentials::from_env(name.to_env_var()) {
-                return Some(credentials);
-            }
+    pub fn credentials(&self) -> Result<Option<Credentials>, IndexCredentialsError> {
+        if let Some(name) = &self.name
+            && let Some(credentials) = Credentials::from_env(name.to_env_var())
+        {
+            return Ok(Some(credentials));
         }
 
-        // Otherwise, extract the credentials from the URL.
-        Credentials::from_url(self.url.url())
+        Credentials::from_url(self.url.url()).map_err(|source| IndexCredentialsError {
+            url: self.url.url().clone(),
+            source,
+        })
     }
 
     /// Resolve the index relative to the given root directory.
     pub fn relative_to(mut self, root_dir: &Path) -> Result<Self, IndexUrlError> {
-        if let IndexUrl::Path(ref url) = self.url {
-            if let Some(given) = url.given() {
-                self.url = IndexUrl::parse(given, Some(root_dir))?;
-            }
-        }
+        self.url = self.url.relative_to(root_dir)?;
         Ok(self)
     }
 
-    /// Return the [`IndexStatusCodeStrategy`] for this index.
-    pub fn status_code_strategy(&self) -> IndexStatusCodeStrategy {
-        if let Some(ignore_error_codes) = &self.ignore_error_codes {
-            IndexStatusCodeStrategy::from_ignored_error_codes(ignore_error_codes)
-        } else {
-            IndexStatusCodeStrategy::from_index_url(self.url.url())
-        }
+    /// Borrow the HTTP request policy for this index.
+    pub(crate) fn request_policy(&self) -> IndexRequestPolicy<'_> {
+        IndexRequestPolicy { index: Some(self) }
     }
 
-    /// Return the cache control header for file requests to this index, if any.
-    pub fn artifact_cache_control(&self) -> Option<&str> {
-        if let Some(artifact_cache_control) = self
-            .cache_control
-            .as_ref()
-            .and_then(|cache_control| cache_control.files.as_deref())
-        {
-            Some(artifact_cache_control)
-        } else {
-            IndexCacheControl::artifact_cache_control(self.url.url())
-        }
-    }
-
-    /// Return the cache control header for API requests to this index, if any.
-    pub fn simple_api_cache_control(&self) -> Option<&str> {
-        if let Some(api_cache_control) = self
-            .cache_control
-            .as_ref()
-            .and_then(|cache_control| cache_control.api.as_deref())
-        {
-            Some(api_cache_control)
-        } else {
-            IndexCacheControl::simple_api_cache_control(self.url.url())
-        }
+    /// Return the package-specific cutoff for this index, falling back to its default cutoff.
+    pub(crate) fn exclude_newer(&self, package: &PackageName) -> Option<&ExcludeNewerOverride> {
+        self.exclude_newer_package
+            .get(package)
+            .or(self.exclude_newer.as_ref())
     }
 }
 
@@ -423,6 +738,7 @@ impl From<IndexUrl> for Index {
         Self {
             name: None,
             url: value,
+            artifact_base_url: None,
             explicit: false,
             default: false,
             origin: None,
@@ -430,7 +746,11 @@ impl From<IndexUrl> for Index {
             publish_url: None,
             authenticate: AuthPolicy::default(),
             ignore_error_codes: None,
+            ignore_file_sizes: false,
             cache_control: None,
+            hash_algorithm: None,
+            exclude_newer: None,
+            exclude_newer_package: BTreeMap::new(),
         }
     }
 }
@@ -440,23 +760,28 @@ impl FromStr for Index {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // Determine whether the source is prefixed with a name, as in `name=https://pypi.org/simple`.
-        if let Some((name, url)) = s.split_once('=') {
-            if !name.chars().any(|c| c == ':') {
-                let name = IndexName::from_str(name)?;
-                let url = IndexUrl::from_str(url)?;
-                return Ok(Self {
-                    name: Some(name),
-                    url,
-                    explicit: false,
-                    default: false,
-                    origin: None,
-                    format: IndexFormat::Simple,
-                    publish_url: None,
-                    authenticate: AuthPolicy::default(),
-                    ignore_error_codes: None,
-                    cache_control: None,
-                });
-            }
+        if let Some((name, url)) = s.split_once('=')
+            && !name.chars().any(|c| c == ':')
+        {
+            let name = IndexName::from_str(name)?;
+            let url = IndexUrl::from_str(url)?;
+            return Ok(Self {
+                name: Some(name),
+                url,
+                artifact_base_url: None,
+                explicit: false,
+                default: false,
+                origin: None,
+                format: IndexFormat::Simple,
+                publish_url: None,
+                authenticate: AuthPolicy::default(),
+                ignore_error_codes: None,
+                ignore_file_sizes: false,
+                cache_control: None,
+                hash_algorithm: None,
+                exclude_newer: None,
+                exclude_newer_package: BTreeMap::new(),
+            });
         }
 
         // Otherwise, assume the source is a URL.
@@ -464,6 +789,7 @@ impl FromStr for Index {
         Ok(Self {
             name: None,
             url,
+            artifact_base_url: None,
             explicit: false,
             default: false,
             origin: None,
@@ -471,7 +797,11 @@ impl FromStr for Index {
             publish_url: None,
             authenticate: AuthPolicy::default(),
             ignore_error_codes: None,
+            ignore_file_sizes: false,
             cache_control: None,
+            hash_algorithm: None,
+            exclude_newer: None,
+            exclude_newer_package: BTreeMap::new(),
         })
     }
 }
@@ -486,12 +816,6 @@ pub struct IndexMetadata {
 }
 
 impl IndexMetadata {
-    /// Return a reference to the [`IndexMetadata`].
-    pub fn as_ref(&self) -> IndexMetadataRef<'_> {
-        let Self { url, format: kind } = self;
-        IndexMetadataRef { url, format: *kind }
-    }
-
     /// Consume the [`IndexMetadata`] and return the [`IndexUrl`].
     pub fn into_url(self) -> IndexUrl {
         self.url
@@ -511,13 +835,6 @@ impl IndexMetadata {
     /// Return the [`IndexUrl`] of the index.
     pub fn url(&self) -> &IndexUrl {
         &self.url
-    }
-}
-
-impl IndexMetadataRef<'_> {
-    /// Return the [`IndexUrl`] of the index.
-    pub fn url(&self) -> &IndexUrl {
-        self.url
     }
 }
 
@@ -564,18 +881,28 @@ struct IndexWire {
     name: Option<IndexName>,
     url: IndexUrl,
     #[serde(default)]
+    artifact_base_url: Option<SafeUrl<Stripped>>,
+    #[serde(default)]
     explicit: bool,
     #[serde(default)]
     default: bool,
     #[serde(default)]
     format: IndexFormat,
-    publish_url: Option<DisplaySafeUrl>,
+    publish_url: Option<SafeUrl>,
     #[serde(default)]
     authenticate: AuthPolicy,
     #[serde(default)]
     ignore_error_codes: Option<Vec<SerializableStatusCode>>,
     #[serde(default)]
+    ignore_file_sizes: bool,
+    #[serde(default)]
     cache_control: Option<IndexCacheControl>,
+    #[serde(default)]
+    hash_algorithm: Option<IndexHashAlgorithm>,
+    #[serde(default)]
+    exclude_newer: Option<ExcludeNewerOverride>,
+    #[serde(default)]
+    exclude_newer_package: BTreeMap<PackageName, ExcludeNewerOverride>,
 }
 
 impl<'de> Deserialize<'de> for Index {
@@ -595,14 +922,19 @@ impl<'de> Deserialize<'de> for Index {
         Ok(Self {
             name: wire.name,
             url: wire.url,
+            artifact_base_url: wire.artifact_base_url,
             explicit: wire.explicit,
             default: wire.default,
             origin: None,
             format: wire.format,
-            publish_url: wire.publish_url,
+            publish_url: wire.publish_url.map(|url| url.with_policy(Stripped)),
             authenticate: wire.authenticate,
             ignore_error_codes: wire.ignore_error_codes,
+            ignore_file_sizes: wire.ignore_file_sizes,
             cache_control: wire.cache_control,
+            hash_algorithm: wire.hash_algorithm,
+            exclude_newer: wire.exclude_newer,
+            exclude_newer_package: wire.exclude_newer_package,
         })
     }
 }
@@ -620,7 +952,107 @@ pub enum IndexSourceError {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
+    use http::HeaderValue;
+
+    use crate::IndexLocations;
+
+    #[test]
+    fn only_bare_defaults_can_stand_in_for_a_proxy() -> Result<(), Box<dyn std::error::Error>> {
+        let url = IndexUrl::parse("https://mirror.example.com/simple/", None)?;
+        let default = Index::from_index_url(url.clone());
+        assert!(default.is_bare_default());
+        let named = Index {
+            name: Some("mirror".parse()?),
+            ..default.clone()
+        };
+        let policy = Index {
+            hash_algorithm: Some(IndexHashAlgorithm::Sha256),
+            ..default
+        };
+        let credentials = Index::from_index_url(IndexUrl::parse(
+            "https://user:secret@mirror.example.com/simple/",
+            None,
+        )?);
+        let extra = Index::from_extra_index_url(url);
+        for index in [named, policy, credentials, extra] {
+            assert!(!index.is_bare_default());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_proxy_index_serialization_redacts_artifact_credentials()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let index: ProxyIndex = toml::from_str(
+            r#"
+            name = "socket"
+            url = "https://simple-user:simple-secret@proxy.example.com/simple/"
+            artifact-base-url = "https://artifact-user:artifact-secret@proxy.example.com/files/"
+            proxy-for = "pypi"
+            "#,
+        )?;
+
+        assert_eq!(index.name.as_deref(), Some("socket"));
+        assert_eq!(index.proxy_for, "pypi".parse()?);
+        assert_eq!(index.url.url().username(), "simple-user");
+        assert_eq!(index.url.url().password(), Some("simple-secret"));
+        assert_eq!(index.artifact_base_url.as_url().username(), "artifact-user");
+        assert_eq!(
+            index.artifact_base_url.as_url().password(),
+            Some("artifact-secret")
+        );
+
+        let serialized = toml::to_string(&index)?;
+        insta::assert_snapshot!(serialized, @r#"
+        name = "socket"
+        url = "https://proxy.example.com/simple/"
+        proxy-for = "pypi"
+        artifact-base-url = "https://proxy.example.com/files/"
+        authenticate = "auto"
+        "#);
+
+        let debug = format!("{index:?}");
+        assert!(!debug.contains("simple-secret"));
+        assert!(!debug.contains("artifact-secret"));
+
+        let restored: ProxyIndex = toml::from_str(&serialized)?;
+        assert_eq!(restored.name.as_deref(), Some("socket"));
+        assert_eq!(restored.proxy_for, "pypi".parse()?);
+        assert!(restored.url.url().username().is_empty());
+        assert!(restored.url.url().password().is_none());
+        let artifact_base = restored.artifact_base_url;
+        assert!(artifact_base.as_url().username().is_empty());
+        assert!(artifact_base.as_url().password().is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_index_allows_colons_and_at_signs_in_artifact_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let index: ProxyIndex = toml::from_str(
+            r#"
+            name = "socket"
+            url = "https://proxy.example.com/simple/"
+            artifact-base-url = "https://proxy.example.com/files/project:build@nightly/"
+            proxy-for = "pypi"
+            "#,
+        )?;
+
+        assert_eq!(
+            index.artifact_base_url.as_url().as_str(),
+            "https://proxy.example.com/files/project:build@nightly/"
+        );
+        let mut upstream =
+            Index::from_index_url(IndexUrl::parse("https://pypi.org/simple/", None)?);
+        upstream.name = Some("pypi".parse()?);
+        IndexLocations::new(vec![upstream], vec![index], Vec::new(), false)?;
+
+        Ok(())
+    }
 
     #[test]
     fn test_index_cache_control_headers() {
@@ -634,9 +1066,16 @@ mod tests {
         let index: Index = toml::from_str(toml_str).unwrap();
         assert_eq!(index.name.as_ref().unwrap().as_ref(), "test-index");
         assert!(index.cache_control.is_some());
+        assert_eq!(index.exclude_newer, None);
         let cache_control = index.cache_control.as_ref().unwrap();
-        assert_eq!(cache_control.api.as_deref(), Some("max-age=600"));
-        assert_eq!(cache_control.files.as_deref(), Some("max-age=3600"));
+        assert_eq!(
+            cache_control.api,
+            Some(HeaderValue::from_static("max-age=600"))
+        );
+        assert_eq!(
+            cache_control.files,
+            Some(HeaderValue::from_static("max-age=3600"))
+        );
     }
 
     #[test]
@@ -650,6 +1089,7 @@ mod tests {
         let index: Index = toml::from_str(toml_str).unwrap();
         assert_eq!(index.name.as_ref().unwrap().as_ref(), "test-index");
         assert_eq!(index.cache_control, None);
+        assert_eq!(index.exclude_newer, None);
     }
 
     #[test]
@@ -664,8 +1104,68 @@ mod tests {
         let index: Index = toml::from_str(toml_str).unwrap();
         assert_eq!(index.name.as_ref().unwrap().as_ref(), "test-index");
         assert!(index.cache_control.is_some());
+        assert_eq!(index.exclude_newer, None);
         let cache_control = index.cache_control.as_ref().unwrap();
-        assert_eq!(cache_control.api.as_deref(), Some("max-age=300"));
+        assert_eq!(
+            cache_control.api,
+            Some(HeaderValue::from_static("max-age=300"))
+        );
         assert_eq!(cache_control.files, None);
+    }
+
+    #[test]
+    fn test_index_invalid_api_cache_control() {
+        let toml_str = r#"
+            name = "test-index"
+            url = "https://test.example.com/simple"
+            cache-control = { api = "max-age=600\n" }
+        "#;
+
+        let err = toml::from_str::<Index>(toml_str).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`cache-control.api` must be a valid HTTP header value")
+        );
+    }
+
+    #[test]
+    fn test_index_invalid_files_cache_control() {
+        let toml_str = r#"
+            name = "test-index"
+            url = "https://test.example.com/simple"
+            cache-control = { files = "max-age=3600\n" }
+        "#;
+
+        let err = toml::from_str::<Index>(toml_str).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`cache-control.files` must be a valid HTTP header value")
+        );
+    }
+
+    #[test]
+    fn test_index_exclude_newer_disable() {
+        let toml_str = r#"
+            name = "internal"
+            url = "https://internal.example.com/simple"
+            exclude-newer = false
+        "#;
+
+        let index: Index = toml::from_str(toml_str).unwrap();
+        assert_eq!(index.name.as_ref().unwrap().as_ref(), "internal");
+        assert_eq!(index.exclude_newer, Some(ExcludeNewerOverride::Disabled));
+    }
+
+    #[test]
+    fn test_index_exclude_newer_relative() {
+        let toml_str = r#"
+            name = "internal"
+            url = "https://internal.example.com/simple"
+            exclude-newer = "7 days"
+        "#;
+
+        let index: Index = toml::from_str(toml_str).unwrap();
+        assert_eq!(index.name.as_ref().unwrap().as_ref(), "internal");
+        assert_matches!(index.exclude_newer, Some(ExcludeNewerOverride::Enabled(_)));
     }
 }

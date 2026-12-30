@@ -1,18 +1,24 @@
-use std::ops::Deref;
+#[cfg(unix)]
+use std::fs::Permissions;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use fs_err as fs;
+#[cfg(unix)]
+use fs_err::os::unix::fs::OpenOptionsExt;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uv_fs::{LockedFile, LockedFileError, LockedFileMode};
 use uv_preview::{Preview, PreviewFeature};
-use uv_redacted::DisplaySafeUrl;
+use uv_redacted::SafeUrl;
 
 use uv_state::{StateBucket, StateStore};
 use uv_static::EnvVars;
 
 use crate::credentials::{Password, Token, Username};
+use crate::index::is_path_prefix;
 use crate::realm::Realm;
 use crate::service::Service;
 use crate::{Credentials, KeyringProvider};
@@ -56,7 +62,7 @@ impl AuthBackend {
 /// Authentication scheme to use.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum AuthScheme {
+enum AuthScheme {
     /// HTTP Basic Authentication
     ///
     /// Uses a username and password.
@@ -90,7 +96,7 @@ pub enum TomlCredentialError {
 }
 
 impl TomlCredentialError {
-    pub fn as_io_error(&self) -> Option<&std::io::Error> {
+    pub(crate) fn as_io_error(&self) -> Option<&std::io::Error> {
         match self {
             Self::Io(err) => Some(err),
             Self::LockedFile(err) => err.as_io_error(),
@@ -124,8 +130,8 @@ pub enum BearerAuthError {
 
 #[derive(Debug, Error, PartialEq)]
 pub enum LookupError {
-    #[error("Multiple credentials found for URL '{0}', specify which username to use")]
-    AmbiguousUsername(DisplaySafeUrl),
+    #[error("Multiple credentials found for URL `{0}`, specify which username to use")]
+    AmbiguousUsername(SafeUrl),
 }
 
 /// A single credential entry in a TOML credentials file.
@@ -230,7 +236,7 @@ impl TryFrom<TomlCredentialWire> for TomlCredential {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct TomlCredentials {
     /// Array of credential entries.
-    #[serde(rename = "credential")]
+    #[serde(default, rename = "credential")]
     credentials: Vec<TomlCredential>,
 }
 
@@ -260,12 +266,31 @@ impl TextCredentialStore {
     }
 
     /// Acquire a lock on the credentials file at the given path.
-    pub async fn lock(path: &Path) -> Result<LockedFile, TomlCredentialError> {
+    async fn lock(path: &Path) -> Result<LockedFile, TomlCredentialError> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            let mut builder = fs::tokio::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                // Only the credentials directory needs owner-only permissions.
+                if let Some(base) = parent.parent() {
+                    fs::tokio::create_dir_all(base).await?;
+                }
+                builder.mode(0o700);
+            }
+            builder.recursive(true).create(parent).await?;
         }
-        let lock = path.with_added_extension("lock");
-        Ok(LockedFile::acquire(lock, LockedFileMode::Exclusive, "credentials store").await?)
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_added_extension("lock"))?;
+        #[cfg(unix)]
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        Ok(LockedFile::lock_file(file, LockedFileMode::Exclusive, "credentials store").await?)
     }
 
     /// Read credentials from a file.
@@ -296,7 +321,9 @@ impl TextCredentialStore {
     /// Returns [`TextCredentialStore`] and a [`LockedFile`] to hold if mutating the store.
     ///
     /// If the store will not be written to following the read, the lock can be dropped.
-    pub async fn read<P: AsRef<Path>>(path: P) -> Result<(Self, LockedFile), TomlCredentialError> {
+    pub(crate) async fn read<P: AsRef<Path>>(
+        path: P,
+    ) -> Result<(Self, LockedFile), TomlCredentialError> {
         let lock = Self::lock(path.as_ref()).await?;
         let store = Self::from_file(path)?;
         Ok((store, lock))
@@ -306,7 +333,7 @@ impl TextCredentialStore {
     ///
     /// Requires a [`LockedFile`] from [`TextCredentialStore::lock`] or
     /// [`TextCredentialStore::read`] to ensure exclusive access.
-    pub fn write<P: AsRef<Path>>(
+    pub async fn write<P: AsRef<Path>>(
         self,
         path: P,
         _lock: LockedFile,
@@ -322,14 +349,23 @@ impl TextCredentialStore {
 
         let toml_creds = TomlCredentials { credentials };
         let content = toml::to_string_pretty(&toml_creds)?;
-        fs::create_dir_all(
-            path.as_ref()
+        let path = path.as_ref();
+        #[cfg(unix)]
+        {
+            let parent = path
                 .parent()
-                .ok_or(TomlCredentialError::CredentialsDirError)?,
-        )?;
-
-        // TODO(zanieb): We should use an atomic write here
-        fs::write(path, content)?;
+                .ok_or(TomlCredentialError::CredentialsDirError)?;
+            // Only tighten the directory uv manages. UV_CREDENTIALS_DIR can point anywhere.
+            if parent == StateStore::from_settings(None)?.bucket(StateBucket::Credentials)
+                && fs::symlink_metadata(parent)?.is_dir()
+            {
+                fs::set_permissions(parent, Permissions::from_mode(0o700))?;
+            }
+            let permissions = Some(Permissions::from_mode(0o600));
+            uv_fs::write_atomic_with_permissions(path, content.as_bytes(), permissions).await?;
+        }
+        #[cfg(not(unix))]
+        fs::tokio::write(path, content).await?;
         Ok(())
     }
 
@@ -338,19 +374,19 @@ impl TextCredentialStore {
     /// The most specific URL prefix match in the same [`Realm`] is returned, if any.
     pub fn get_credentials(
         &self,
-        url: &DisplaySafeUrl,
+        url: &SafeUrl,
         username: Option<&str>,
     ) -> Result<Option<&Credentials>, LookupError> {
         let request_realm = Realm::from(url);
 
         // Perform an exact lookup first
-        // TODO(zanieb): Consider adding `DisplaySafeUrlRef` so we can avoid this clone
+        // TODO(zanieb): Consider adding `SafeUrlRef` so we can avoid this clone
         // TODO(zanieb): We could also return early here if we can't normalize to a `Service`
         if let Ok(url_service) = Service::try_from(url.clone()) {
-            if let Some(credential) = self.credentials.get(&(
-                url_service.clone(),
-                Username::from(username.map(str::to_string)),
-            )) {
+            if let Some(credential) = self
+                .credentials
+                .get(&(url_service, Username::from(username.map(str::to_string))))
+            {
                 return Ok(Some(credential));
             }
         }
@@ -359,15 +395,15 @@ impl TextCredentialStore {
         let mut best: Option<(usize, &Service, &Credentials)> = None;
 
         for ((service, stored_username), credential) in &self.credentials {
-            let service_realm = Realm::from(service.url().deref());
+            let service_realm = Realm::from(service.url());
 
             // Only consider services in the same realm
             if service_realm != request_realm {
                 continue;
             }
 
-            // Service path must be a prefix of request path
-            if !url.path().starts_with(service.url().path()) {
+            // Service path must be a prefix of the request path.
+            if !is_path_prefix(service.url().path(), url.path()) {
                 continue;
             }
 
@@ -405,9 +441,9 @@ impl TextCredentialStore {
     }
 
     /// Remove credentials for a given service.
-    pub fn remove(&mut self, service: &Service, username: Username) -> Option<Credentials> {
+    pub fn remove(&mut self, service: Service, username: Username) -> Option<Credentials> {
         // Remove the specific credential for this service and username
-        self.credentials.remove(&(service.clone(), username))
+        self.credentials.remove(&(service, username))
     }
 }
 
@@ -417,6 +453,7 @@ mod tests {
     use std::str::FromStr;
 
     use tempfile::NamedTempFile;
+    use test_case::test_case;
 
     use super::*;
 
@@ -462,20 +499,20 @@ mod tests {
 
         let service = Service::from_str("https://example.com").unwrap();
         store.insert(service.clone(), credentials.clone());
-        let url = DisplaySafeUrl::parse("https://example.com/").unwrap();
+        let url = SafeUrl::parse("https://example.com/").unwrap();
         assert!(store.get_credentials(&url, None).unwrap().is_some());
 
-        let url = DisplaySafeUrl::parse("https://example.com/path").unwrap();
+        let url = SafeUrl::parse("https://example.com/path").unwrap();
         let retrieved = store.get_credentials(&url, None).unwrap().unwrap();
         assert_eq!(retrieved.username(), Some("user"));
         assert_eq!(retrieved.password(), Some("pass"));
 
         assert!(
             store
-                .remove(&service, Username::from(Some("user".to_string())))
+                .remove(service, Username::from(Some("user".to_string())))
                 .is_some()
         );
-        let url = DisplaySafeUrl::parse("https://example.com/").unwrap();
+        let url = SafeUrl::parse("https://example.com/").unwrap();
         assert!(store.get_credentials(&url, None).unwrap().is_none());
     }
 
@@ -501,12 +538,12 @@ password = "pass2"
 
         let store = TextCredentialStore::from_file(temp_file.path()).unwrap();
 
-        let url = DisplaySafeUrl::parse("https://example.com/").unwrap();
+        let url = SafeUrl::parse("https://example.com/").unwrap();
         assert!(store.get_credentials(&url, None).unwrap().is_some());
-        let url = DisplaySafeUrl::parse("https://test.org/").unwrap();
+        let url = SafeUrl::parse("https://test.org/").unwrap();
         assert!(store.get_credentials(&url, None).unwrap().is_some());
 
-        let url = DisplaySafeUrl::parse("https://example.com").unwrap();
+        let url = SafeUrl::parse("https://example.com").unwrap();
         let cred = store.get_credentials(&url, None).unwrap().unwrap();
         assert_eq!(cred.username(), Some("testuser"));
         assert_eq!(cred.password(), Some("testpass"));
@@ -516,8 +553,9 @@ password = "pass2"
         store
             .write(
                 temp_output.path(),
-                TextCredentialStore::lock(temp_file.path()).await.unwrap(),
+                TextCredentialStore::lock(temp_output.path()).await.unwrap(),
             )
+            .await
             .unwrap();
 
         let content = fs::read_to_string(temp_output.path()).unwrap();
@@ -525,83 +563,52 @@ password = "pass2"
         assert!(content.contains("testuser"));
     }
 
-    #[test]
-    fn test_prefix_matching() {
+    #[test_case("https://example.com/api", true; "exact path")]
+    #[test_case("https://example.com/api/v1", true; "child path")]
+    #[test_case("https://example.com/api/v1/users", true; "descendant path")]
+    #[test_case("https://example.com/different", false; "different path")]
+    // Not a complete path segment match
+    #[test_case("https://example.com/ap", false; "shorter partial segment")]
+    #[test_case("https://example.com/apiary", false; "extended segment")]
+    #[test_case("https://example.com/api-v2", false; "hyphenated segment")]
+    // Shorter than the stored prefix
+    #[test_case("https://example.com", false; "root URL")]
+    fn test_prefix_matching(url: &str, is_match: bool) {
         let mut store = TextCredentialStore::default();
         let credentials = Credentials::basic(Some("user".to_string()), Some("pass".to_string()));
 
         // Store credentials for a specific path prefix
-        let service = Service::from_str("https://example.com/api").unwrap();
-        store.insert(service.clone(), credentials.clone());
+        let service = Service::from_str("https://example.com/api").expect("valid service URL");
+        store.insert(service, credentials);
 
-        // Should match URLs that are prefixes of the stored service
-        let matching_urls = [
-            "https://example.com/api",
-            "https://example.com/api/v1",
-            "https://example.com/api/v1/users",
-        ];
-
-        for url_str in matching_urls {
-            let url = DisplaySafeUrl::parse(url_str).unwrap();
-            let cred = store.get_credentials(&url, None).unwrap();
-            assert!(cred.is_some(), "Failed to match URL with prefix: {url_str}");
-        }
-
-        // Should NOT match URLs that are not prefixes
-        let non_matching_urls = [
-            "https://example.com/different",
-            "https://example.com/ap", // Not a complete path segment match
-            "https://example.com",    // Shorter than the stored prefix
-        ];
-
-        for url_str in non_matching_urls {
-            let url = DisplaySafeUrl::parse(url_str).unwrap();
-            let cred = store.get_credentials(&url, None).unwrap();
-            assert!(cred.is_none(), "Should not match non-prefix URL: {url_str}");
-        }
+        let url = SafeUrl::parse(url).expect("valid request URL");
+        let credentials = store
+            .get_credentials(&url, None)
+            .expect("credential lookup");
+        assert_eq!(credentials.is_some(), is_match);
     }
 
-    #[test]
-    fn test_realm_based_matching() {
+    #[test_case("https://example.com", true; "exact realm")]
+    #[test_case("https://example.com/path", true; "child path")]
+    #[test_case("https://example.com/different/path", true; "descendant path")]
+    // Default HTTPS port
+    #[test_case("https://example.com:443/path", true; "default port")]
+    #[test_case("http://example.com", false; "different scheme")]
+    #[test_case("https://different.com", false; "different host")]
+    #[test_case("https://example.com:8080", false; "different port")]
+    fn test_realm_based_matching(url: &str, is_match: bool) {
         let mut store = TextCredentialStore::default();
         let credentials = Credentials::basic(Some("user".to_string()), Some("pass".to_string()));
 
         // Store by full URL (realm)
-        let service = Service::from_str("https://example.com").unwrap();
-        store.insert(service.clone(), credentials.clone());
+        let service = Service::from_str("https://example.com").expect("valid service URL");
+        store.insert(service, credentials);
 
-        // Should match URLs in the same realm
-        let matching_urls = [
-            "https://example.com",
-            "https://example.com/path",
-            "https://example.com/different/path",
-            "https://example.com:443/path", // Default HTTPS port
-        ];
-
-        for url_str in matching_urls {
-            let url = DisplaySafeUrl::parse(url_str).unwrap();
-            let cred = store.get_credentials(&url, None).unwrap();
-            assert!(
-                cred.is_some(),
-                "Failed to match URL in same realm: {url_str}"
-            );
-        }
-
-        // Should NOT match URLs in different realms
-        let non_matching_urls = [
-            "http://example.com",       // Different scheme
-            "https://different.com",    // Different host
-            "https://example.com:8080", // Different port
-        ];
-
-        for url_str in non_matching_urls {
-            let url = DisplaySafeUrl::parse(url_str).unwrap();
-            let cred = store.get_credentials(&url, None).unwrap();
-            assert!(
-                cred.is_none(),
-                "Should not match URL in different realm: {url_str}"
-            );
-        }
+        let url = SafeUrl::parse(url).expect("valid request URL");
+        let credentials = store
+            .get_credentials(&url, None)
+            .expect("credential lookup");
+        assert_eq!(credentials.is_some(), is_match);
     }
 
     #[test]
@@ -619,12 +626,12 @@ password = "pass2"
         store.insert(specific_service.clone(), specific_cred);
 
         // Should match the most specific prefix
-        let url = DisplaySafeUrl::parse("https://example.com/api/v1/users").unwrap();
+        let url = SafeUrl::parse("https://example.com/api/v1/users").unwrap();
         let cred = store.get_credentials(&url, None).unwrap().unwrap();
         assert_eq!(cred.username(), Some("specific"));
 
         // Should match the general prefix for non-specific paths
-        let url = DisplaySafeUrl::parse("https://example.com/api/v2").unwrap();
+        let url = SafeUrl::parse("https://example.com/api/v2").unwrap();
         let cred = store.get_credentials(&url, None).unwrap().unwrap();
         assert_eq!(cred.username(), Some("general"));
     }
@@ -632,7 +639,7 @@ password = "pass2"
     #[test]
     fn test_username_exact_url_match() {
         let mut store = TextCredentialStore::default();
-        let url = DisplaySafeUrl::parse("https://example.com").unwrap();
+        let url = SafeUrl::parse("https://example.com").unwrap();
         let service = Service::from_str("https://example.com").unwrap();
         let user1_creds = Credentials::basic(Some("user1".to_string()), Some("pass1".to_string()));
         store.insert(service.clone(), user1_creds.clone());
@@ -673,7 +680,7 @@ password = "pass2"
         store.insert(general_service, general_creds);
         store.insert(specific_service, specific_creds);
 
-        let url = DisplaySafeUrl::parse("https://example.com/api/v1/users").unwrap();
+        let url = SafeUrl::parse("https://example.com/api/v1/users").unwrap();
 
         // Should match specific credentials when username matches
         let result = store.get_credentials(&url, Some("specific_user")).unwrap();
@@ -706,7 +713,7 @@ password = "pass2"
         store.insert(service.clone(), user1_creds);
         store.insert(service.clone(), user2_creds);
 
-        let url = DisplaySafeUrl::parse("https://example.com/api/v1").unwrap();
+        let url = SafeUrl::parse("https://example.com/api/v1").unwrap();
 
         // When no username is specified, should return an error because there are multiple matches with same specificity
         let result = store.get_credentials(&url, None);
