@@ -8,30 +8,42 @@ use std::sync::{Arc, LazyLock, RwLock};
 use itertools::Either;
 use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
-use url::{ParseError, Url};
-use uv_auth::RealmRef;
+use url::ParseError;
+use uv_auth::{Index as AuthIndex, RealmRef};
 use uv_cache_key::CanonicalUrl;
+use uv_normalize::PackageName;
 use uv_pep508::{Scheme, VerbatimUrl, VerbatimUrlError, split_scheme};
-use uv_redacted::DisplaySafeUrl;
+use uv_pypi_types::HashAlgorithm;
+use uv_redacted::SafeUrl;
+use uv_redacted::policy::{SerializationPolicy, Stripped};
 use uv_warnings::warn_user;
 
-use crate::{Index, IndexStatusCodeStrategy, Verbatim};
+use crate::proxy_index::{build_routes, select_proxy};
+use crate::{
+    ExcludeNewerOverride, File, Index, IndexName, IndexRequestPolicy, ProxyIndex,
+    ProxyIndexConfigError, ProxyIndexUpstream, ProxyRoute, Verbatim,
+};
 
-static PYPI_URL: LazyLock<DisplaySafeUrl> =
-    LazyLock::new(|| DisplaySafeUrl::parse("https://pypi.org/simple").unwrap());
+pub static PYPI_URL: LazyLock<SafeUrl> =
+    LazyLock::new(|| SafeUrl::parse("https://pypi.org/simple").unwrap());
+
+pub(crate) static PYPI_ARTIFACT_BASE_URL: LazyLock<SafeUrl> = LazyLock::new(|| {
+    SafeUrl::parse("https://files.pythonhosted.org/packages/")
+        .expect("the PyPI artifact base URL must be valid")
+});
 
 static DEFAULT_INDEX: LazyLock<Index> = LazyLock::new(|| {
     Index::from_index_url(IndexUrl::Pypi(Arc::new(VerbatimUrl::from_url(
-        PYPI_URL.clone(),
+        PYPI_URL.clone().with_policy(Stripped),
     ))))
 });
 
 /// The URL of an index to use for fetching packages (e.g., PyPI).
 #[derive(Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub enum IndexUrl {
-    Pypi(Arc<VerbatimUrl>),
-    Url(Arc<VerbatimUrl>),
-    Path(Arc<VerbatimUrl>),
+    Pypi(Arc<VerbatimUrl<Stripped>>),
+    Url(Arc<VerbatimUrl<Stripped>>),
+    Path(Arc<VerbatimUrl<Stripped>>),
 }
 
 impl IndexUrl {
@@ -44,11 +56,34 @@ impl IndexUrl {
         Ok(Self::from(url))
     }
 
-    /// Return the root [`Url`] of the index, if applicable.
+    /// Resolve a relative path to a local index against `root_dir`.
+    pub fn relative_to(self, root_dir: &Path) -> Result<Self, IndexUrlError> {
+        // Use `given()` to recover the original path, since parsing may have made it
+        // absolute in a different working directory.
+        if let Self::Path(ref url) = self
+            && let Some(given) = url.given()
+        {
+            return Self::parse(given, Some(root_dir));
+        }
+        Ok(self)
+    }
+
+    /// Return whether this URL and `other` refer to the same package index.
+    pub(crate) fn is_same_index(&self, other: &Self) -> bool {
+        RealmRef::from(self.url()) == RealmRef::from(other.url())
+            && CanonicalUrl::new(self.url().clone()) == CanonicalUrl::new(other.url().clone())
+    }
+
+    /// Return whether this URL refers to the default PyPI package index.
+    pub(crate) fn is_pypi(&self) -> bool {
+        self.is_same_index(DEFAULT_INDEX.url())
+    }
+
+    /// Return the root [`SafeUrl`] of the index, if applicable.
     ///
     /// For indexes with a `/simple` endpoint, this is simply the URL with the final segment
     /// removed. This is useful, e.g., for credential propagation to other endpoints on the index.
-    pub fn root(&self) -> Option<DisplaySafeUrl> {
+    pub fn root(&self) -> Option<SafeUrl> {
         let mut segments = self.url().path_segments()?;
         let last = match segments.next_back()? {
             // If the last segment is empty due to a trailing `/`, skip it (as in `pop_if_empty`)
@@ -83,24 +118,28 @@ impl schemars::JsonSchema for IndexUrl {
 
 impl IndexUrl {
     #[inline]
-    fn inner(&self) -> &VerbatimUrl {
+    fn inner(&self) -> &VerbatimUrl<Stripped> {
         match self {
             Self::Pypi(url) | Self::Url(url) | Self::Path(url) => url,
         }
     }
 
     /// Return the raw URL for the index.
-    pub fn url(&self) -> &DisplaySafeUrl {
-        self.inner().raw()
+    pub fn url(&self) -> &SafeUrl {
+        self.inner().raw().as_url()
     }
 
-    /// Convert the index URL into a [`DisplaySafeUrl`].
-    pub fn into_url(self) -> DisplaySafeUrl {
-        self.inner().to_url()
+    /// Convert the index URL into a [`SafeUrl`].
+    pub fn into_url(self) -> SafeUrl<Stripped> {
+        match self {
+            Self::Pypi(url) | Self::Url(url) | Self::Path(url) => {
+                Arc::unwrap_or_clone(url).into_url()
+            }
+        }
     }
 
     /// Return the redacted URL for the index, omitting any sensitive credentials.
-    pub fn without_credentials(&self) -> Cow<'_, DisplaySafeUrl> {
+    pub fn without_credentials(&self) -> Cow<'_, SafeUrl> {
         let url = self.url();
         if url.username().is_empty() && url.password().is_none() {
             Cow::Borrowed(url)
@@ -121,17 +160,17 @@ impl IndexUrl {
             return;
         };
 
-        if let Some(path) = verbatim_url.given() {
-            if !is_disambiguated_path(path) {
-                if cfg!(windows) {
-                    warn_user!(
-                        "Relative paths passed to `--index` or `--default-index` should be disambiguated from index names (use `.\\{path}` or `./{path}`). Support for ambiguous values will be removed in the future"
-                    );
-                } else {
-                    warn_user!(
-                        "Relative paths passed to `--index` or `--default-index` should be disambiguated from index names (use `./{path}`). Support for ambiguous values will be removed in the future"
-                    );
-                }
+        if let Some(path) = verbatim_url.given()
+            && !is_disambiguated_path(path)
+        {
+            if cfg!(windows) {
+                warn_user!(
+                    "Relative paths passed to `--index` or `--default-index` should be disambiguated from index names (use `.\\{path}` or `./{path}`). Support for ambiguous values will be removed in the future"
+                );
+            } else {
+                warn_user!(
+                    "Relative paths passed to `--index` or `--default-index` should be disambiguated from index names (use `./{path}`). Support for ambiguous values will be removed in the future"
+                );
             }
         }
     }
@@ -195,7 +234,7 @@ impl serde::ser::Serialize for IndexUrl {
     where
         S: serde::ser::Serializer,
     {
-        self.inner().without_credentials().serialize(serializer)
+        self.inner().serialize(serializer)
     }
 }
 
@@ -222,11 +261,12 @@ impl<'de> serde::de::Deserialize<'de> for IndexUrl {
     }
 }
 
-impl From<VerbatimUrl> for IndexUrl {
-    fn from(url: VerbatimUrl) -> Self {
+impl<P: SerializationPolicy> From<VerbatimUrl<P>> for IndexUrl {
+    fn from(url: VerbatimUrl<P>) -> Self {
+        let url = url.with_policy(Stripped);
         if url.scheme() == "file" {
             Self::Path(Arc::new(url))
-        } else if *url.raw() == *PYPI_URL {
+        } else if *url.raw().as_url() == *PYPI_URL {
             Self::Pypi(Arc::new(url))
         } else {
             Self::Url(Arc::new(url))
@@ -234,17 +274,17 @@ impl From<VerbatimUrl> for IndexUrl {
     }
 }
 
-impl From<IndexUrl> for DisplaySafeUrl {
+impl From<IndexUrl> for SafeUrl {
     fn from(index: IndexUrl) -> Self {
-        index.inner().to_url()
+        index.into_url().into_url()
     }
 }
 
 impl Deref for IndexUrl {
-    type Target = Url;
+    type Target = SafeUrl;
 
     fn deref(&self) -> &Self::Target {
-        self.inner()
+        self.url()
     }
 }
 
@@ -252,22 +292,144 @@ impl Deref for IndexUrl {
 ///
 /// This type merges the legacy `--index-url`, `--extra-index-url`, and `--find-links` options,
 /// along with the uv-specific `--index` and `--default-index`.
-#[derive(Default, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct IndexLocations {
     indexes: Vec<Index>,
+    proxy_indexes: Vec<ProxyIndex>,
     flat_index: Vec<Index>,
     no_index: bool,
+    /// Validated routes from upstream indexes to their configured proxies.
+    pub(crate) routes: Vec<Arc<ProxyRoute>>,
+}
+
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "routes are derived from the index configuration"
+)]
+impl std::fmt::Debug for IndexLocations {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        let mut debug = formatter.debug_struct("IndexLocations");
+        debug.field("indexes", &self.indexes);
+        if !self.proxy_indexes.is_empty() {
+            debug.field("proxy_indexes", &self.proxy_indexes);
+        }
+        debug
+            .field("flat_index", &self.flat_index)
+            .field("no_index", &self.no_index)
+            .finish()
+    }
+}
+
+/// Return the first declaration of each named index, even when lookups are disabled.
+fn declared_indexes<'a>(
+    indexes: impl Iterator<Item = &'a Index>,
+) -> impl Iterator<Item = &'a Index> {
+    let mut seen = FxHashSet::default();
+    indexes.filter(move |index| index.name.as_ref().is_none_or(|name| seen.insert(name)))
 }
 
 impl IndexLocations {
+    /// Replace bare proxy defaults with their upstream in the same priority slot.
+    ///
+    /// Select the first proxy for each upstream before changing any defaults. Include
+    /// shadowed defaults and implicit PyPI here, since the proxy URL can shadow its own
+    /// upstream. As in normal proxy resolution, a matching non-default index takes priority.
+    pub fn resolve_proxy_defaults<'a>(
+        indexes: &mut [Index],
+        proxies: impl IntoIterator<Item = &'a ProxyIndex>,
+    ) {
+        let mut selected = Vec::new();
+        for proxy in proxies {
+            if let Some(upstream) = declared_indexes(indexes.iter())
+                .chain(std::iter::once(&*DEFAULT_INDEX))
+                .filter(|index| proxy.proxy_for.matches(index))
+                .min_by_key(|index| index.default)
+            {
+                select_proxy(&mut selected, upstream, proxy);
+            }
+        }
+
+        let defaults: Vec<_> = selected
+            .into_iter()
+            .filter(|(upstream, _)| upstream.default)
+            .map(|(upstream, proxy)| (&proxy.url, upstream.clone()))
+            .collect();
+        for index in indexes {
+            if index.is_bare_default()
+                && let Some((_, upstream)) = defaults
+                    .iter()
+                    .find(|(url, _)| index.url().is_same_index(url))
+            {
+                index.clone_from(upstream);
+            }
+        }
+    }
+
     /// Determine the index URLs to use for fetching packages.
-    pub fn new(indexes: Vec<Index>, flat_index: Vec<Index>, no_index: bool) -> Self {
-        Self {
+    pub fn new(
+        indexes: Vec<Index>,
+        proxy_indexes: Vec<ProxyIndex>,
+        flat_index: Vec<Index>,
+        no_index: bool,
+    ) -> Result<Self, ProxyIndexConfigError> {
+        let mut locations = Self {
             indexes,
             flat_index,
             no_index,
+            ..Self::default()
+        };
+        if proxy_indexes.is_empty() {
+            return Ok(locations);
         }
+        // Check names before precedence discards shadowed declarations.
+        locations.check_names(&proxy_indexes)?;
+        if no_index {
+            locations.proxy_indexes = proxy_indexes;
+            return Ok(locations);
+        }
+
+        let selected = locations.select_proxies(proxy_indexes)?;
+        let routes = build_routes(&locations, &selected)?;
+        locations.proxy_indexes = selected.into_iter().map(|(_, proxy)| proxy).collect();
+        locations.routes = routes;
+        Ok(locations)
+    }
+
+    /// All ordinary index declarations in their original order, including shadowed indexes.
+    pub fn index_declarations(&self) -> &[Index] {
+        &self.indexes
+    }
+
+    /// Remove proxy declarations and routes, keeping the resolved upstream indexes.
+    #[must_use]
+    pub fn without_proxies(mut self) -> Self {
+        self.proxy_indexes.clear();
+        self.routes.clear();
+        self
+    }
+
+    /// Return configured package indexes in declaration order, excluding proxy indexes.
+    pub(crate) fn configured_indexes(&self) -> impl Iterator<Item = &Index> {
+        declared_indexes(self.indexes.iter()).filter(|_| !self.no_index)
+    }
+
+    /// Return the configured proxy indexes in declaration order.
+    ///
+    /// Proxy indexes are not separate package sources. They provide request URLs and
+    /// authentication for their original indexes.
+    pub fn proxy_indexes(&self) -> impl Iterator<Item = &Index> {
+        self.proxy_routes().map(ProxyRoute::index)
+    }
+
+    /// Return the upstream selector for a named proxy index.
+    pub fn proxy_target(&self, name: &IndexName) -> Option<&ProxyIndexUpstream> {
+        if self.no_index {
+            return None;
+        }
+        self.proxy_indexes
+            .iter()
+            .find(|proxy| proxy.name.as_ref() == Some(name))
+            .map(|proxy| &proxy.proxy_for)
     }
 
     /// Combine a set of index locations.
@@ -276,26 +438,30 @@ impl IndexLocations {
     /// have `no_index` set.
     ///
     /// If the current index location has an `index` set, it will be preserved.
-    #[must_use]
-    pub fn combine(self, indexes: Vec<Index>, flat_index: Vec<Index>, no_index: bool) -> Self {
-        Self {
-            indexes: self.indexes.into_iter().chain(indexes).collect(),
-            flat_index: self.flat_index.into_iter().chain(flat_index).collect(),
-            no_index: self.no_index || no_index,
+    pub fn combine(
+        mut self,
+        indexes: Vec<Index>,
+        flat_index: Vec<Index>,
+        no_index: bool,
+    ) -> Result<Self, ProxyIndexConfigError> {
+        self.flat_index.extend(flat_index);
+        // Flat indexes cannot be proxy targets.
+        if indexes.is_empty() && !no_index {
+            return Ok(self);
         }
+        self.indexes.extend(indexes);
+        Self::new(
+            self.indexes,
+            self.proxy_indexes,
+            self.flat_index,
+            self.no_index || no_index,
+        )
     }
 
-    /// Returns `true` if no index configuration is set, i.e., the [`IndexLocations`] matches the
-    /// default configuration.
-    pub fn is_none(&self) -> bool {
-        *self == Self::default()
+    /// Whether the user configured package sources. Proxies only change how uv accesses them.
+    pub fn has_configured_sources(&self) -> bool {
+        self.no_index || !self.indexes.is_empty() || !self.flat_index.is_empty()
     }
-}
-
-/// Returns `true` if two [`IndexUrl`]s refer to the same index.
-fn is_same_index(a: &IndexUrl, b: &IndexUrl) -> bool {
-    RealmRef::from(&**b.url()) == RealmRef::from(&**a.url())
-        && CanonicalUrl::new(a.url()) == CanonicalUrl::new(b.url())
 }
 
 impl<'a> IndexLocations {
@@ -308,10 +474,7 @@ impl<'a> IndexLocations {
         if self.no_index {
             None
         } else {
-            let mut seen = FxHashSet::default();
-            self.indexes
-                .iter()
-                .filter(move |index| index.name.as_ref().is_none_or(|name| seen.insert(name)))
+            self.configured_indexes()
                 .find(|index| index.default)
                 .or_else(|| Some(&DEFAULT_INDEX))
         }
@@ -324,13 +487,21 @@ impl<'a> IndexLocations {
         if self.no_index {
             Either::Left(std::iter::empty())
         } else {
-            let mut seen = FxHashSet::default();
             Either::Right(
-                self.indexes
-                    .iter()
-                    .filter(move |index| index.name.as_ref().is_none_or(|name| seen.insert(name)))
+                self.configured_indexes()
                     .filter(|index| !index.default && !index.explicit),
             )
+        }
+    }
+
+    /// Return an iterator over the explicit [`Index`] entries.
+    ///
+    /// Explicit indexes are only used when pinned via `tool.uv.sources`.
+    pub fn explicit_indexes(&'a self) -> impl Iterator<Item = &'a Index> + 'a {
+        if self.no_index {
+            Either::Left(std::iter::empty())
+        } else {
+            Either::Right(self.configured_indexes().filter(|index| index.explicit))
         }
     }
 
@@ -348,6 +519,15 @@ impl<'a> IndexLocations {
             .filter(|index| !index.explicit)
     }
 
+    /// Return an iterator over all [`Index`] entries to fetch in order.
+    ///
+    /// Unlike [`IndexLocations::indexes`], indexes with duplicate raw URLs are excluded.
+    pub fn fetch_indexes(&'a self) -> impl Iterator<Item = &'a Index> + 'a {
+        let mut seen = FxHashSet::default();
+        self.indexes()
+            .filter(move |index| seen.insert(index.raw_url()))
+    }
+
     /// Return an iterator over all simple [`Index`] entries in order.
     ///
     /// If `no_index` was enabled, then this always returns an empty iterator.
@@ -355,31 +535,18 @@ impl<'a> IndexLocations {
         if self.no_index {
             Either::Left(std::iter::empty())
         } else {
-            let mut seen = FxHashSet::default();
-            Either::Right(
-                self.indexes
-                    .iter()
-                    .filter(move |index| index.name.as_ref().is_none_or(|name| seen.insert(name))),
-            )
+            Either::Right(self.configured_indexes())
         }
     }
 
-    /// Return an iterator over the [`FlatIndexLocation`] entries.
-    pub fn flat_indexes(&'a self) -> impl Iterator<Item = &'a Index> + 'a {
+    /// Return an iterator over the flat [`Index`] entries.
+    pub fn flat_indexes(&'a self) -> impl DoubleEndedIterator<Item = &'a Index> + 'a {
         self.flat_index.iter()
     }
 
     /// Return the `--no-index` flag.
     pub fn no_index(&self) -> bool {
         self.no_index
-    }
-
-    /// Clone the index locations into a [`IndexUrls`] instance.
-    pub fn index_urls(&'a self) -> IndexUrls {
-        IndexUrls {
-            indexes: self.indexes.clone(),
-            no_index: self.no_index,
-        }
     }
 
     /// Return a vector containing all allowed [`Index`] entries.
@@ -390,7 +557,7 @@ impl<'a> IndexLocations {
     /// that the last-defined index is the first item in the vector.
     pub fn allowed_indexes(&'a self) -> Vec<&'a Index> {
         if self.no_index {
-            self.flat_index.iter().rev().collect()
+            self.flat_indexes().rev().collect()
         } else {
             let mut indexes = vec![];
 
@@ -399,7 +566,7 @@ impl<'a> IndexLocations {
             for index in {
                 self.indexes
                     .iter()
-                    .chain(self.flat_index.iter())
+                    .chain(self.flat_indexes())
                     .filter(move |index| index.name.as_ref().is_none_or(|name| seen.insert(name)))
             } {
                 if index.default {
@@ -429,121 +596,14 @@ impl<'a> IndexLocations {
     /// that the last-defined index is the first item in the vector.
     pub fn known_indexes(&'a self) -> impl Iterator<Item = &'a Index> {
         if self.no_index {
-            Either::Left(self.flat_index.iter().rev())
+            Either::Left(self.flat_indexes().rev())
         } else {
             Either::Right(
                 std::iter::once(&*DEFAULT_INDEX)
-                    .chain(self.flat_index.iter().rev())
+                    .chain(self.flat_indexes().rev())
                     .chain(self.indexes.iter().rev()),
             )
         }
-    }
-
-    /// Return the Simple API cache control header for an [`IndexUrl`], if configured.
-    pub fn simple_api_cache_control_for(&self, url: &IndexUrl) -> Option<&str> {
-        for index in &self.indexes {
-            if is_same_index(index.url(), url) {
-                return index.simple_api_cache_control();
-            }
-        }
-        None
-    }
-
-    /// Return the artifact cache control header for an [`IndexUrl`], if configured.
-    pub fn artifact_cache_control_for(&self, url: &IndexUrl) -> Option<&str> {
-        for index in &self.indexes {
-            if is_same_index(index.url(), url) {
-                return index.artifact_cache_control();
-            }
-        }
-        None
-    }
-}
-
-impl From<&IndexLocations> for uv_auth::Indexes {
-    fn from(index_locations: &IndexLocations) -> Self {
-        Self::from_indexes(index_locations.allowed_indexes().into_iter().map(|index| {
-            let mut url = index.url().url().clone();
-            url.set_username("").ok();
-            url.set_password(None).ok();
-            let mut root_url = index.url().root().unwrap_or_else(|| url.clone());
-            root_url.set_username("").ok();
-            root_url.set_password(None).ok();
-            uv_auth::Index {
-                url,
-                root_url,
-                auth_policy: index.authenticate,
-            }
-        }))
-    }
-}
-
-/// The index URLs to use for fetching packages.
-///
-/// This type merges the legacy `--index-url` and `--extra-index-url` options, along with the
-/// uv-specific `--index` and `--default-index`.
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
-pub struct IndexUrls {
-    indexes: Vec<Index>,
-    no_index: bool,
-}
-
-impl<'a> IndexUrls {
-    pub fn from_indexes(indexes: Vec<Index>) -> Self {
-        Self {
-            indexes,
-            no_index: false,
-        }
-    }
-
-    /// Return the default [`Index`] entry.
-    ///
-    /// If `--no-index` is set, return `None`.
-    ///
-    /// If no index is provided, use the `PyPI` index.
-    fn default_index(&'a self) -> Option<&'a Index> {
-        if self.no_index {
-            None
-        } else {
-            let mut seen = FxHashSet::default();
-            self.indexes
-                .iter()
-                .filter(move |index| index.name.as_ref().is_none_or(|name| seen.insert(name)))
-                .find(|index| index.default)
-                .or_else(|| Some(&DEFAULT_INDEX))
-        }
-    }
-
-    /// Return an iterator over the implicit [`Index`] entries.
-    ///
-    /// Default and explicit indexes are excluded.
-    fn implicit_indexes(&'a self) -> impl Iterator<Item = &'a Index> + 'a {
-        if self.no_index {
-            Either::Left(std::iter::empty())
-        } else {
-            let mut seen = FxHashSet::default();
-            Either::Right(
-                self.indexes
-                    .iter()
-                    .filter(move |index| index.name.as_ref().is_none_or(|name| seen.insert(name)))
-                    .filter(|index| !index.default && !index.explicit),
-            )
-        }
-    }
-
-    /// Return an iterator over all [`IndexUrl`] entries in order.
-    ///
-    /// Prioritizes the `[tool.uv.index]` definitions over the `--extra-index-url` definitions
-    /// over the `--index-url` definition.
-    ///
-    /// If `no_index` was enabled, then this always returns an empty
-    /// iterator.
-    pub fn indexes(&'a self) -> impl Iterator<Item = &'a Index> + 'a {
-        let mut seen = FxHashSet::default();
-        self.implicit_indexes()
-            .chain(self.default_index())
-            .filter(|index| !index.explicit)
-            .filter(move |index| seen.insert(index.raw_url())) // Filter out redundant raw URLs
     }
 
     /// Return an iterator over all user-defined [`Index`] entries in order.
@@ -551,65 +611,96 @@ impl<'a> IndexUrls {
     /// Prioritizes the `[tool.uv.index]` definitions over the `--extra-index-url` definitions
     /// over the `--index-url` definition.
     ///
-    /// Unlike [`IndexUrl::indexes`], this includes explicit indexes and does _not_ insert PyPI
-    /// as a fallback default.
+    /// Unlike [`IndexLocations::indexes`], this includes explicit indexes and does _not_ insert
+    /// PyPI as a fallback default.
     ///
-    /// If `no_index` was enabled, then this always returns an empty
-    /// iterator.
+    /// If `no_index` was enabled, then this always returns an empty iterator.
     pub fn defined_indexes(&'a self) -> impl Iterator<Item = &'a Index> + 'a {
         if self.no_index {
             return Either::Left(std::iter::empty());
         }
 
-        let mut seen = FxHashSet::default();
         let (non_default, default) = self
-            .indexes
-            .iter()
-            .filter(move |index| {
-                if let Some(name) = &index.name {
-                    seen.insert(name)
-                } else {
-                    true
-                }
-            })
+            .configured_indexes()
             .partition::<Vec<_>, _>(|index| !index.default);
 
         Either::Right(non_default.into_iter().chain(default))
     }
 
-    /// Return the `--no-index` flag.
-    pub fn no_index(&self) -> bool {
-        self.no_index
+    /// Return the first ordinary index configured with the given URL.
+    pub(super) fn index_for_url(&self, url: &IndexUrl) -> Option<&Index> {
+        self.indexes
+            .iter()
+            .find(|index| index.url().is_same_index(url))
     }
 
-    /// Return the [`IndexStatusCodeStrategy`] for an [`IndexUrl`].
-    pub fn status_code_strategy_for(&self, url: &IndexUrl) -> IndexStatusCodeStrategy {
-        for index in &self.indexes {
-            if is_same_index(index.url(), url) {
-                return index.status_code_strategy();
-            }
-        }
-        IndexStatusCodeStrategy::Default
+    /// Return the HTTP request policy for an index, or the default for an unconfigured URL.
+    ///
+    /// A proxied index uses its proxy's policy, whether looked up by its upstream or proxy URL.
+    pub fn request_policy(&self, url: &IndexUrl) -> IndexRequestPolicy<'_> {
+        self.proxy_route_for(url)
+            .map(ProxyRoute::index)
+            .or_else(|| self.index_for_url(url))
+            .or_else(|| {
+                self.proxy_indexes()
+                    .find(|proxy| proxy.url().is_same_index(url))
+            })
+            .map(Index::request_policy)
+            .unwrap_or_default()
     }
 
-    /// Return the Simple API cache control header for an [`IndexUrl`], if configured.
-    pub fn simple_api_cache_control_for(&self, url: &IndexUrl) -> Option<&str> {
-        for index in &self.indexes {
-            if is_same_index(index.url(), url) {
-                return index.simple_api_cache_control();
-            }
-        }
-        None
+    /// Return the usable size of a file advertised by this canonical index.
+    pub fn file_size(&self, url: &IndexUrl, file: &File) -> Option<u64> {
+        // A distribution cannot be empty, so treat zero as an unknown size.
+        file.size.filter(|&size| {
+            size != 0
+                && self
+                    .index_for_url(url)
+                    .is_none_or(|index| !index.ignore_file_sizes)
+        })
     }
 
-    /// Return the artifact cache control header for an [`IndexUrl`], if configured.
-    pub fn artifact_cache_control_for(&self, url: &IndexUrl) -> Option<&str> {
-        for index in &self.indexes {
-            if is_same_index(index.url(), url) {
-                return index.artifact_cache_control();
-            }
-        }
-        None
+    /// Return the hash algorithm required for distributions resolved from a canonical index.
+    pub fn hash_algorithm_for(&self, url: &IndexUrl) -> Option<HashAlgorithm> {
+        self.index_for_url(url)
+            .and_then(|index| index.hash_algorithm.map(HashAlgorithm::from))
+    }
+
+    /// Return the `exclude-newer` setting for a package on its canonical index, if configured.
+    pub fn exclude_newer_for(
+        &self,
+        url: &IndexUrl,
+        package: &PackageName,
+    ) -> Option<&ExcludeNewerOverride> {
+        self.index_for_url(url)
+            .and_then(|index| index.exclude_newer(package))
+    }
+}
+
+impl From<&IndexLocations> for uv_auth::Indexes {
+    /// Builds the authentication configuration for package indexes and their proxies.
+    fn from(index_locations: &IndexLocations) -> Self {
+        Self::from_indexes(
+            index_locations
+                .allowed_indexes()
+                .into_iter()
+                .chain(index_locations.proxy_indexes())
+                .map(|index| {
+                    let url = index.raw_url();
+                    let mut index = AuthIndex {
+                        url: url.clone(),
+                        root_url: index.root_url().unwrap_or_else(|| url.clone()),
+                        auth_policy: index.authenticate,
+                    };
+                    // Credential lookups use these URLs with the username supplied separately.
+                    // The client caches credentials separately from these lookup URLs.
+                    for url in [&mut index.url, &mut index.root_url] {
+                        url.set_username("").ok();
+                        url.set_password(None).ok();
+                    }
+                    index
+                }),
+        )
     }
 }
 
@@ -664,7 +755,7 @@ impl IndexCapabilities {
     }
 
     /// Mark an [`IndexUrl`] as returning a `401 Unauthorized` status code.
-    pub fn set_unauthorized(&self, index_url: IndexUrl) {
+    pub(crate) fn set_unauthorized(&self, index_url: IndexUrl) {
         self.0
             .write()
             .unwrap()
@@ -683,7 +774,7 @@ impl IndexCapabilities {
     }
 
     /// Mark an [`IndexUrl`] as returning a `403 Forbidden` status code.
-    pub fn set_forbidden(&self, index_url: IndexUrl) {
+    pub(crate) fn set_forbidden(&self, index_url: IndexUrl) {
         self.0
             .write()
             .unwrap()
@@ -695,9 +786,148 @@ impl IndexCapabilities {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use super::*;
-    use crate::{IndexCacheControl, IndexFormat, IndexName};
-    use uv_small_str::SmallString;
+    use crate::proxy_index::tests::{pypi_index, pypi_proxy};
+    use crate::{IndexCacheControl, IndexName, IndexStatusCodeDecision, IndexStatusCodeStrategy};
+    use http::{HeaderValue, StatusCode};
+
+    fn index_urls<'a>(indexes: impl IntoIterator<Item = &'a Index>) -> Vec<&'a str> {
+        indexes
+            .into_iter()
+            .map(|index| index.url().url().as_str())
+            .collect()
+    }
+
+    #[test]
+    fn proxy_indexes_are_excluded_from_resolution_iterators() -> Result<(), Box<dyn Error>> {
+        let proxy = pypi_proxy()?;
+        let physical_url = proxy.url.clone();
+        let upstream = pypi_index()?;
+        let upstream_url = upstream.raw_url().clone();
+        let locations = IndexLocations::new(vec![upstream], vec![proxy], Vec::new(), false)?;
+
+        assert_eq!(locations.configured_indexes().count(), 1);
+        assert_eq!(locations.proxy_indexes().count(), 1);
+        assert_eq!(
+            locations.default_index().map(Index::raw_url),
+            Some(&upstream_url)
+        );
+        assert!(locations.indexes().all(|index| index.url != physical_url));
+        assert!(
+            locations
+                .fetch_indexes()
+                .all(|index| index.url != physical_url)
+        );
+        assert!(
+            locations
+                .simple_indexes()
+                .all(|index| index.url != physical_url)
+        );
+        assert!(
+            locations
+                .explicit_indexes()
+                .all(|index| index.url != physical_url)
+        );
+        assert!(
+            locations
+                .implicit_indexes()
+                .all(|index| index.url != physical_url)
+        );
+        assert!(
+            locations
+                .defined_indexes()
+                .all(|index| index.url != physical_url)
+        );
+        assert!(
+            locations
+                .known_indexes()
+                .all(|index| index.url != physical_url)
+        );
+        assert!(
+            locations
+                .allowed_indexes()
+                .iter()
+                .all(|index| index.url != physical_url)
+        );
+
+        let ordinary = Index::from_str("https://ordinary.example.com/simple/")?;
+        let locations = locations.combine(vec![ordinary], Vec::new(), false)?;
+        assert_eq!(
+            index_urls(locations.simple_indexes()),
+            [
+                "https://pypi.org/simple/",
+                "https://ordinary.example.com/simple/"
+            ]
+        );
+        assert_eq!(
+            locations
+                .proxy_indexes()
+                .map(|proxy| proxy.raw_url().as_str())
+                .collect::<Vec<_>>(),
+            [physical_url.as_str()]
+        );
+        assert_eq!(locations.proxy_routes().count(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn no_index_suppresses_all_proxy_configuration() -> Result<(), Box<dyn Error>> {
+        let proxy = pypi_proxy()?;
+        let locations = IndexLocations::new(vec![pypi_index()?], vec![proxy], Vec::new(), false)?
+            .combine(Vec::new(), Vec::new(), true)?;
+
+        assert!(locations.default_index().is_none());
+        assert_eq!(locations.configured_indexes().count(), 0);
+        assert_eq!(locations.proxy_indexes().count(), 0);
+        assert_eq!(locations.indexes().count(), 0);
+        assert_eq!(locations.fetch_indexes().count(), 0);
+        assert_eq!(locations.simple_indexes().count(), 0);
+        assert!(locations.allowed_indexes().is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_indexes_with_the_same_url_use_the_first_definition() -> Result<(), Box<dyn Error>> {
+        let first: Index = toml::from_str(
+            r#"
+            name = "first"
+            url = "https://index.example.com/simple/"
+            cache-control = { api = "no-cache" }
+            hash-algorithm = "sha256"
+            exclude-newer = false
+            "#,
+        )?;
+        let second: Index = toml::from_str(
+            r#"
+            name = "second"
+            url = "https://index.example.com/simple"
+            cache-control = { api = "max-age=300" }
+            hash-algorithm = "sha512"
+            exclude-newer = "7 days"
+            "#,
+        )?;
+        let url = second.url.clone();
+        let locations = IndexLocations::new(vec![first, second], Vec::new(), Vec::new(), false)?;
+
+        assert_eq!(
+            locations.request_policy(&url).simple_api_cache_control(),
+            Some(HeaderValue::from_static("no-cache")),
+        );
+        assert_eq!(
+            locations.hash_algorithm_for(&url),
+            Some(HashAlgorithm::Sha256)
+        );
+        assert_eq!(
+            locations.exclude_newer_for(&url, &"demo".parse()?),
+            Some(&ExcludeNewerOverride::Disabled),
+        );
+
+        Ok(())
+    }
 
     #[test]
     fn test_index_url_parse_valid_paths() {
@@ -733,185 +963,278 @@ mod tests {
     }
 
     #[test]
-    fn test_cache_control_lookup() {
-        use std::str::FromStr;
+    fn named_indexes_use_first_definition() -> Result<(), Box<dyn Error>> {
+        let first = Index::from_str("shared=https://first.example.com/simple")?;
+        let mut shadowed = Index::from_str("shared=https://shadowed.example.com/simple")?;
+        shadowed.explicit = true;
+        let mut explicit = Index::from_str("explicit=https://explicit.example.com/simple")?;
+        explicit.explicit = true;
+        let shadowed_implicit =
+            Index::from_str("explicit=https://shadowed-implicit.example.com/simple")?;
+        let mut default = Index::from_str("default=https://default.example.com/simple")?;
+        default.default = true;
 
-        use uv_small_str::SmallString;
+        let locations = IndexLocations::new(
+            vec![first, shadowed, explicit, shadowed_implicit, default],
+            vec![],
+            vec![],
+            false,
+        )?;
 
-        use crate::IndexFormat;
-        use crate::index_name::IndexName;
+        assert_eq!(
+            index_urls(locations.simple_indexes()),
+            [
+                "https://first.example.com/simple",
+                "https://explicit.example.com/simple",
+                "https://default.example.com/simple",
+            ]
+        );
+        assert_eq!(
+            index_urls(locations.implicit_indexes()),
+            ["https://first.example.com/simple"]
+        );
+        assert_eq!(
+            index_urls(locations.explicit_indexes()),
+            ["https://explicit.example.com/simple"]
+        );
+        assert_eq!(
+            index_urls(locations.indexes()),
+            [
+                "https://first.example.com/simple",
+                "https://default.example.com/simple",
+            ]
+        );
+        assert_eq!(
+            index_urls(locations.defined_indexes()),
+            [
+                "https://first.example.com/simple",
+                "https://explicit.example.com/simple",
+                "https://default.example.com/simple",
+            ]
+        );
 
-        let indexes = vec![
-            Index {
-                name: Some(IndexName::from_str("index1").unwrap()),
-                url: IndexUrl::from_str("https://index1.example.com/simple").unwrap(),
-                cache_control: Some(crate::IndexCacheControl {
-                    api: Some(SmallString::from("max-age=300")),
-                    files: Some(SmallString::from("max-age=1800")),
-                }),
-                explicit: false,
-                default: false,
-                origin: None,
-                format: IndexFormat::Simple,
-                publish_url: None,
-                authenticate: uv_auth::AuthPolicy::default(),
-                ignore_error_codes: None,
-            },
-            Index {
-                name: Some(IndexName::from_str("index2").unwrap()),
-                url: IndexUrl::from_str("https://index2.example.com/simple").unwrap(),
-                cache_control: None,
-                explicit: false,
-                default: false,
-                origin: None,
-                format: IndexFormat::Simple,
-                publish_url: None,
-                authenticate: uv_auth::AuthPolicy::default(),
-                ignore_error_codes: None,
-            },
+        Ok(())
+    }
+
+    #[test]
+    fn unnamed_indexes_are_not_deduplicated() -> Result<(), Box<dyn Error>> {
+        let first = Index::from_str("https://first.example.com/simple")?;
+        let repeated = Index::from_str("https://first.example.com/simple")?;
+        let last = Index::from_str("https://last.example.com/simple")?;
+        let locations = IndexLocations::new(vec![first, repeated, last], vec![], vec![], false)?;
+        let expected = [
+            "https://first.example.com/simple",
+            "https://first.example.com/simple",
+            "https://last.example.com/simple",
         ];
 
-        let index_urls = IndexUrls::from_indexes(indexes);
-
-        let url1 = IndexUrl::from_str("https://index1.example.com/simple").unwrap();
+        assert_eq!(index_urls(locations.simple_indexes()), expected);
+        assert_eq!(index_urls(locations.implicit_indexes()), expected);
+        assert_eq!(index_urls(locations.defined_indexes()), expected);
         assert_eq!(
-            index_urls.simple_api_cache_control_for(&url1),
-            Some("max-age=300")
-        );
-        assert_eq!(
-            index_urls.artifact_cache_control_for(&url1),
-            Some("max-age=1800")
+            index_urls(locations.fetch_indexes()),
+            [
+                "https://first.example.com/simple",
+                "https://last.example.com/simple",
+                "https://pypi.org/simple",
+            ]
         );
 
-        let url2 = IndexUrl::from_str("https://index2.example.com/simple").unwrap();
-        assert_eq!(index_urls.simple_api_cache_control_for(&url2), None);
-        assert_eq!(index_urls.artifact_cache_control_for(&url2), None);
-
-        let url3 = IndexUrl::from_str("https://index3.example.com/simple").unwrap();
-        assert_eq!(index_urls.simple_api_cache_control_for(&url3), None);
-        assert_eq!(index_urls.artifact_cache_control_for(&url3), None);
+        Ok(())
     }
 
     #[test]
-    fn test_pytorch_default_cache_control() {
-        // Test that PyTorch indexes get default cache control from the getter methods
-        let indexes = vec![Index {
-            name: Some(IndexName::from_str("pytorch").unwrap()),
-            url: IndexUrl::from_str("https://download.pytorch.org/whl/cu118").unwrap(),
-            cache_control: None, // No explicit cache control
-            explicit: false,
-            default: false,
-            origin: None,
-            format: IndexFormat::Simple,
-            publish_url: None,
-            authenticate: uv_auth::AuthPolicy::default(),
-            ignore_error_codes: None,
-        }];
+    fn shadowed_default_falls_back_to_pypi() -> Result<(), Box<dyn Error>> {
+        let first = Index::from_str("shared=https://first.example.com/simple")?;
+        let mut shadowed = Index::from_str("shared=https://shadowed.example.com/simple")?;
+        shadowed.default = true;
+        let locations = IndexLocations::new(vec![first, shadowed], vec![], vec![], false)?;
 
-        let index_urls = IndexUrls::from_indexes(indexes.clone());
-        let index_locations = IndexLocations::new(indexes, Vec::new(), false);
-
-        let pytorch_url = IndexUrl::from_str("https://download.pytorch.org/whl/cu118").unwrap();
-
-        // IndexUrls should return the default for PyTorch
-        assert_eq!(index_urls.simple_api_cache_control_for(&pytorch_url), None);
         assert_eq!(
-            index_urls.artifact_cache_control_for(&pytorch_url),
-            Some("max-age=365000000, immutable, public")
-        );
-
-        // IndexLocations should also return the default for PyTorch
-        assert_eq!(
-            index_locations.simple_api_cache_control_for(&pytorch_url),
-            None
+            index_urls(locations.default_index()),
+            ["https://pypi.org/simple"]
         );
         assert_eq!(
-            index_locations.artifact_cache_control_for(&pytorch_url),
-            Some("max-age=365000000, immutable, public")
+            index_urls(locations.indexes()),
+            [
+                "https://first.example.com/simple",
+                "https://pypi.org/simple",
+            ]
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_pytorch_user_override_cache_control() {
-        // Test that user-specified cache control overrides PyTorch defaults
-        let indexes = vec![Index {
-            name: Some(IndexName::from_str("pytorch").unwrap()),
-            url: IndexUrl::from_str("https://download.pytorch.org/whl/cu118").unwrap(),
+    fn fetch_indexes_deduplicates_raw_urls() -> Result<(), Box<dyn Error>> {
+        let url = IndexUrl::from_str("https://index.example.com/simple").unwrap();
+        let mut first = Index::from(url.clone());
+        first.name = Some(IndexName::from_str("first").unwrap());
+        let mut second = Index::from(url);
+        second.name = Some(IndexName::from_str("second").unwrap());
+        second.default = true;
+        let locations = IndexLocations::new(vec![first, second], Vec::new(), Vec::new(), false)?;
+
+        assert_eq!(locations.indexes().count(), 2);
+        assert_eq!(locations.fetch_indexes().count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cache_control_lookup() -> Result<(), Box<dyn Error>> {
+        let configured = IndexUrl::from_str("https://index1.example.com/simple")?;
+        let unconfigured = IndexUrl::from_str("https://index2.example.com/simple")?;
+        let locations = IndexLocations::new(
+            vec![
+                Index {
+                    cache_control: Some(IndexCacheControl {
+                        api: Some(HeaderValue::from_static("max-age=300")),
+                        files: Some(HeaderValue::from_static("max-age=1800")),
+                    }),
+                    ..Index::from(configured.clone())
+                },
+                Index::from(unconfigured.clone()),
+            ],
+            Vec::new(),
+            Vec::new(),
+            false,
+        )?;
+
+        let policy = locations.request_policy(&configured);
+        assert_eq!(
+            policy.simple_api_cache_control(),
+            Some(HeaderValue::from_static("max-age=300"))
+        );
+        assert_eq!(
+            policy.artifact_cache_control(),
+            Some(HeaderValue::from_static("max-age=1800"))
+        );
+
+        let policy = locations.request_policy(&unconfigured);
+        assert_eq!(policy.simple_api_cache_control(), None);
+        assert_eq!(policy.artifact_cache_control(), None);
+
+        let unknown = IndexUrl::from_str("https://download.pytorch.org/whl/cu118")?;
+        let policy = locations.request_policy(&unknown);
+        assert_eq!(policy.simple_api_cache_control(), None);
+        assert_eq!(policy.artifact_cache_control(), None);
+        assert_eq!(
+            policy.status_code_strategy(),
+            IndexStatusCodeStrategy::Default
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn request_policy_distinguishes_configured_and_builtin_status_codes()
+    -> Result<(), Box<dyn Error>> {
+        let url = IndexUrl::from_str("https://download.pytorch.org/whl/cu118")?;
+        let implicit = IndexLocations::new(vec![Index::from(url.clone())], vec![], vec![], false)?;
+        let explicit: Index = toml::from_str(
+            r#"url = "https://download.pytorch.org/whl/cu118"
+               ignore-error-codes = [403]"#,
+        )?;
+        let explicit = IndexLocations::new(vec![explicit], vec![], vec![], false)?;
+        let implicit_policy = implicit.request_policy(&url);
+        let explicit_policy = explicit.request_policy(&url);
+        let capabilities = IndexCapabilities::default();
+        for policy in [implicit_policy, explicit_policy] {
+            assert_eq!(
+                policy.status_code_strategy().handle_status_code(
+                    StatusCode::FORBIDDEN,
+                    &url,
+                    &capabilities,
+                ),
+                IndexStatusCodeDecision::Ignore
+            );
+        }
+        assert!(!implicit_policy.ignores_error_code(StatusCode::FORBIDDEN));
+        assert!(explicit_policy.ignores_error_code(StatusCode::FORBIDDEN));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_ignored_status_codes_override_pytorch_default() -> Result<(), Box<dyn Error>> {
+        let url = IndexUrl::from_str("https://download.pytorch.org/whl/cu118")?;
+        let index: Index = toml::from_str(
+            r#"url = "https://download.pytorch.org/whl/cu118"
+               ignore-error-codes = []"#,
+        )?;
+        let locations = IndexLocations::new(vec![index], vec![], vec![], false)?;
+        let policy = locations.request_policy(&url);
+        let capabilities = IndexCapabilities::default();
+        assert_eq!(
+            policy.status_code_strategy().handle_status_code(
+                StatusCode::FORBIDDEN,
+                &url,
+                &capabilities,
+            ),
+            IndexStatusCodeDecision::Fail(StatusCode::FORBIDDEN)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_pytorch_default_cache_control() -> Result<(), Box<dyn Error>> {
+        let url = IndexUrl::from_str("https://download.pytorch.org/whl/cu118")?;
+        let locations = IndexLocations::new(
+            vec![Index::from(url.clone())],
+            Vec::new(),
+            Vec::new(),
+            false,
+        )?;
+        let policy = locations.request_policy(&url);
+        assert_eq!(policy.simple_api_cache_control(), None);
+        assert_eq!(
+            policy.artifact_cache_control(),
+            Some(HeaderValue::from_static(
+                "max-age=365000000, immutable, public",
+            ))
+        );
+        assert_eq!(policy.configured_files_cache_control(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_pytorch_user_override_cache_control() -> Result<(), Box<dyn Error>> {
+        let url = IndexUrl::from_str("https://download.pytorch.org/whl/cu118")?;
+        let index = Index {
             cache_control: Some(IndexCacheControl {
-                api: Some(SmallString::from("no-cache")),
-                files: Some(SmallString::from("max-age=3600")),
+                api: Some(HeaderValue::from_static("no-cache")),
+                files: Some(HeaderValue::from_static("max-age=3600")),
             }),
-            explicit: false,
-            default: false,
-            origin: None,
-            format: IndexFormat::Simple,
-            publish_url: None,
-            authenticate: uv_auth::AuthPolicy::default(),
-            ignore_error_codes: None,
-        }];
-
-        let index_urls = IndexUrls::from_indexes(indexes.clone());
-        let index_locations = IndexLocations::new(indexes, Vec::new(), false);
-
-        let pytorch_url = IndexUrl::from_str("https://download.pytorch.org/whl/cu118").unwrap();
-
-        // User settings should override defaults
+            ..Index::from(url.clone())
+        };
+        let locations = IndexLocations::new(vec![index], Vec::new(), Vec::new(), false)?;
+        let policy = locations.request_policy(&url);
         assert_eq!(
-            index_urls.simple_api_cache_control_for(&pytorch_url),
-            Some("no-cache")
+            policy.simple_api_cache_control(),
+            Some(HeaderValue::from_static("no-cache"))
         );
         assert_eq!(
-            index_urls.artifact_cache_control_for(&pytorch_url),
-            Some("max-age=3600")
+            policy.artifact_cache_control(),
+            Some(HeaderValue::from_static("max-age=3600"))
         );
-
-        // Same for IndexLocations
-        assert_eq!(
-            index_locations.simple_api_cache_control_for(&pytorch_url),
-            Some("no-cache")
-        );
-        assert_eq!(
-            index_locations.artifact_cache_control_for(&pytorch_url),
-            Some("max-age=3600")
-        );
+        Ok(())
     }
 
     #[test]
-    fn test_nvidia_default_cache_control() {
-        // Test that NVIDIA indexes get default cache control from the getter methods
-        let indexes = vec![Index {
-            name: Some(IndexName::from_str("nvidia").unwrap()),
-            url: IndexUrl::from_str("https://pypi.nvidia.com").unwrap(),
-            cache_control: None, // No explicit cache control
-            explicit: false,
-            default: false,
-            origin: None,
-            format: IndexFormat::Simple,
-            publish_url: None,
-            authenticate: uv_auth::AuthPolicy::default(),
-            ignore_error_codes: None,
-        }];
-
-        let index_urls = IndexUrls::from_indexes(indexes.clone());
-        let index_locations = IndexLocations::new(indexes, Vec::new(), false);
-
-        let nvidia_url = IndexUrl::from_str("https://pypi.nvidia.com").unwrap();
-
-        // IndexUrls should return the default for NVIDIA
-        assert_eq!(index_urls.simple_api_cache_control_for(&nvidia_url), None);
+    fn test_nvidia_default_cache_control() -> Result<(), Box<dyn Error>> {
+        let url = IndexUrl::from_str("https://pypi.nvidia.com")?;
+        let locations = IndexLocations::new(
+            vec![Index::from(url.clone())],
+            Vec::new(),
+            Vec::new(),
+            false,
+        )?;
+        let policy = locations.request_policy(&url);
+        assert_eq!(policy.simple_api_cache_control(), None);
         assert_eq!(
-            index_urls.artifact_cache_control_for(&nvidia_url),
-            Some("max-age=365000000, immutable, public")
+            policy.artifact_cache_control(),
+            Some(HeaderValue::from_static(
+                "max-age=365000000, immutable, public",
+            ))
         );
-
-        // IndexLocations should also return the default for NVIDIA
-        assert_eq!(
-            index_locations.simple_api_cache_control_for(&nvidia_url),
-            None
-        );
-        assert_eq!(
-            index_locations.artifact_cache_control_for(&nvidia_url),
-            Some("max-age=365000000, immutable, public")
-        );
+        Ok(())
     }
 }

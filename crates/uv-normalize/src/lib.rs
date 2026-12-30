@@ -1,17 +1,17 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
-pub use dist_info_name::DistInfoName;
 pub use extra_name::{DefaultExtras, ExtraName};
 pub use group_name::{DEV_DEPENDENCIES, DefaultGroups, GroupName, PipGroupName};
 pub use package_name::PackageName;
+pub use variant::{InvalidVariantComponent, VariantFeature, VariantNamespace, VariantValue};
 
 use uv_small_str::SmallString;
 
-mod dist_info_name;
 mod extra_name;
 mod group_name;
 mod package_name;
+mod variant;
 
 /// Validate and normalize an unowned package or extra name.
 pub(crate) fn validate_and_normalize_ref(
@@ -27,6 +27,11 @@ pub(crate) fn validate_and_normalize_ref(
 
 /// Normalize an unowned package or extra name.
 fn normalize(name: &str) -> Result<String, InvalidNameError> {
+    // An empty string is not a valid package, extra, or group name.
+    if name.is_empty() {
+        return Err(InvalidNameError(name.to_string()));
+    }
+
     let mut normalized = String::with_capacity(name.len());
 
     let mut last = None;
@@ -61,6 +66,11 @@ fn normalize(name: &str) -> Result<String, InvalidNameError> {
 
 /// Returns `true` if the name is already normalized.
 fn is_normalized(name: impl AsRef<str>) -> Result<bool, InvalidNameError> {
+    // An empty string is not a valid package, extra, or group name.
+    if name.as_ref().is_empty() {
+        return Err(InvalidNameError(name.as_ref().to_string()));
+    }
+
     let mut last = None;
     for char in name.as_ref().bytes() {
         match char {
@@ -101,13 +111,6 @@ fn is_normalized(name: impl AsRef<str>) -> Result<bool, InvalidNameError> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InvalidNameError(String);
 
-impl InvalidNameError {
-    /// Returns the invalid name.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 impl Display for InvalidNameError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -125,18 +128,11 @@ impl Error for InvalidNameError {}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InvalidPipGroupPathError(String);
 
-impl InvalidPipGroupPathError {
-    /// Returns the invalid path.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 impl Display for InvalidPipGroupPathError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "The `--group` path is required to end in 'pyproject.toml' for compatibility with pip; got: {}",
+            "The `--group` path is required to end in `pyproject.toml` for compatibility with pip; got: {}",
             self.0,
         )
     }
@@ -172,72 +168,55 @@ impl From<InvalidPipGroupPathError> for InvalidPipGroupError {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
-    #[test]
-    fn normalize() {
-        let inputs = [
-            "friendly-bard",
-            "Friendly-Bard",
-            "FRIENDLY-BARD",
-            "friendly.bard",
-            "friendly_bard",
-            "friendly--bard",
-            "friendly-.bard",
-            "FrIeNdLy-._.-bArD",
-        ];
-        for input in inputs {
-            assert_eq!(
-                validate_and_normalize_ref(input).unwrap().as_ref(),
-                "friendly-bard"
-            );
-        }
+    #[test_case("friendly-bard"; "normalized")]
+    #[test_case("Friendly-Bard"; "title_case")]
+    #[test_case("FRIENDLY-BARD"; "uppercase")]
+    #[test_case("friendly.bard"; "dot_separator")]
+    #[test_case("friendly_bard"; "underscore_separator")]
+    #[test_case("friendly--bard"; "double_dash_separator")]
+    #[test_case("friendly-.bard"; "dash_dot_separator")]
+    #[test_case("FrIeNdLy-._.-bArD"; "mixed_case_and_separators")]
+    fn normalize(input: &str) {
+        assert_eq!(
+            validate_and_normalize_ref(input).unwrap().as_ref(),
+            "friendly-bard"
+        );
     }
 
-    #[test]
-    fn check() {
-        let inputs = ["friendly-bard", "friendlybard"];
-        for input in inputs {
-            assert!(is_normalized(input).unwrap(), "{input:?}");
-        }
-
-        let inputs = [
-            "friendly.bard",
-            "friendly.BARD",
-            "friendly_bard",
-            "friendly--bard",
-            "friendly-.bard",
-            "FrIeNdLy-._.-bArD",
-        ];
-        for input in inputs {
-            assert!(!is_normalized(input).unwrap(), "{input:?}");
-        }
+    #[test_case("friendly-bard", true; "normalized_with_dash")]
+    #[test_case("friendlybard", true; "normalized_without_dash")]
+    #[test_case("friendly.bard", false; "dot_separator")]
+    #[test_case("friendly.BARD", false; "dot_separator_and_uppercase")]
+    #[test_case("friendly_bard", false; "underscore_separator")]
+    #[test_case("friendly--bard", false; "double_dash_separator")]
+    #[test_case("friendly-.bard", false; "dash_dot_separator")]
+    #[test_case("FrIeNdLy-._.-bArD", false; "mixed_case_and_separators")]
+    fn check(input: &str, expected: bool) {
+        assert_eq!(is_normalized(input).unwrap(), expected, "{input:?}");
     }
 
-    #[test]
-    fn unchanged() {
-        // Unchanged
-        let unchanged = ["friendly-bard", "1okay", "okay2"];
-        for input in unchanged {
-            assert_eq!(validate_and_normalize_ref(input).unwrap().as_ref(), input);
-            assert!(is_normalized(input).unwrap());
-        }
+    #[test_case("friendly-bard")]
+    #[test_case("1okay")]
+    #[test_case("okay2")]
+    fn unchanged(input: &str) {
+        assert_eq!(validate_and_normalize_ref(input).unwrap().as_ref(), input);
+        assert!(is_normalized(input).unwrap());
     }
 
-    #[test]
-    fn failures() {
-        let failures = [
-            " starts-with-space",
-            "-starts-with-dash",
-            "ends-with-dash-",
-            "ends-with-space ",
-            "includes!invalid-char",
-            "space in middle",
-            "alpha-α",
-        ];
-        for input in failures {
-            assert!(validate_and_normalize_ref(input).is_err());
-            assert!(is_normalized(input).is_err());
-        }
+    #[test_case(""; "empty")]
+    #[test_case(" starts-with-space"; "leading_space")]
+    #[test_case("-starts-with-dash"; "leading_dash")]
+    #[test_case("ends-with-dash-"; "trailing_dash")]
+    #[test_case("ends-with-space "; "trailing_space")]
+    #[test_case("includes!invalid-char"; "punctuation")]
+    #[test_case("space in middle"; "internal_space")]
+    #[test_case("alpha-α"; "non_ascii")]
+    fn failures(input: &str) {
+        assert!(validate_and_normalize_ref(input).is_err());
+        assert!(is_normalized(input).is_err());
     }
 }

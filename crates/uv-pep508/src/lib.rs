@@ -23,27 +23,30 @@ use std::fmt::{Debug, Display, Formatter};
 use std::path::Path;
 use std::str::FromStr;
 
+use itertools::Itertools;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
+#[cfg(feature = "unsafe-url")]
+#[expect(clippy::disallowed_types, reason = "Supports the opt-in raw URL API")]
 use url::Url;
 
 use uv_cache_key::{CacheKey, CacheKeyHasher};
 use uv_normalize::{ExtraName, PackageName};
 
 use crate::cursor::Cursor;
+pub(crate) use crate::marker::MarkerValue;
 pub use crate::marker::{
     CanonicalMarkerValueExtra, CanonicalMarkerValueString, CanonicalMarkerValueVersion,
     ContainsMarkerTree, ExtraMarkerTree, ExtraOperator, InMarkerTree, MarkerEnvironment,
     MarkerEnvironmentBuilder, MarkerExpression, MarkerOperator, MarkerTree, MarkerTreeContents,
-    MarkerTreeKind, MarkerValue, MarkerValueExtra, MarkerValueList, MarkerValueString,
-    MarkerValueVersion, MarkerWarningKind, StringMarkerTree, StringVersion, VersionMarkerTree,
+    MarkerTreeKind, MarkerValueExtra, MarkerValueList, MarkerValueString, MarkerValueVersion,
+    MarkerWarningKind, StringMarkerTree, StringVersion, VersionMarkerTree,
 };
 pub use crate::origin::RequirementOrigin;
 #[cfg(feature = "non-pep508-extensions")]
 pub use crate::unnamed::{UnnamedRequirement, UnnamedRequirementUrl};
 pub use crate::verbatim_url::{
-    Scheme, VerbatimUrl, VerbatimUrlError, expand_env_vars, looks_like_git_repository,
-    split_scheme, strip_host,
+    Scheme, VerbatimUrl, VerbatimUrlError, expand_env_vars, looks_like_git_repository, split_scheme,
 };
 /// Version and version specifiers used in requirements (reexport).
 // https://github.com/konstin/pep508_rs/issues/19
@@ -87,6 +90,10 @@ pub enum Pep508ErrorSource<T: Pep508Url = VerbatimUrl> {
 impl<T: Pep508Url> Display for Pep508Error<T> {
     /// Pretty formatting with underline.
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        if self.input.is_empty() {
+            return Display::fmt(&self.message, f);
+        }
+
         // We can use char indices here since it's a Vec<char>
         let start_offset = self.input[..self.start]
             .chars()
@@ -151,69 +158,44 @@ impl<T: Pep508Url> Requirement<T> {
 
     /// Returns a [`Display`] implementation that doesn't mask credentials.
     pub fn displayable_with_credentials(&self) -> impl Display {
-        RequirementDisplay {
-            requirement: self,
-            display_credentials: true,
-        }
+        std::fmt::from_fn(|f| fmt_requirement(self, f, true))
     }
 }
 
 impl<T: Pep508Url + Display> Display for Requirement<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        RequirementDisplay {
-            requirement: self,
-            display_credentials: false,
-        }
-        .fmt(f)
+        fmt_requirement(self, f, false)
     }
 }
 
-struct RequirementDisplay<'a, T>
-where
-    T: Pep508Url + Display,
-{
-    requirement: &'a Requirement<T>,
+fn fmt_requirement<T: Pep508Url + Display>(
+    requirement: &Requirement<T>,
+    f: &mut Formatter<'_>,
     display_credentials: bool,
-}
-
-impl<T: Pep508Url + Display> Display for RequirementDisplay<'_, T> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.requirement.name)?;
-        if !self.requirement.extras.is_empty() {
-            write!(
-                f,
-                "[{}]",
-                self.requirement
-                    .extras
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )?;
-        }
-        if let Some(version_or_url) = &self.requirement.version_or_url {
-            match version_or_url {
-                VersionOrUrl::VersionSpecifier(version_specifier) => {
-                    let version_specifier: Vec<String> =
-                        version_specifier.iter().map(ToString::to_string).collect();
-                    write!(f, "{}", version_specifier.join(","))?;
-                }
-                VersionOrUrl::Url(url) => {
-                    let url_string = if self.display_credentials {
-                        url.displayable_with_credentials().to_string()
-                    } else {
-                        url.to_string()
-                    };
-                    // We add the space for markers later if necessary
-                    write!(f, " @ {url_string}")?;
+) -> std::fmt::Result {
+    write!(f, "{}", requirement.name)?;
+    if !requirement.extras.is_empty() {
+        write!(f, "[{}]", requirement.extras.iter().format(","))?;
+    }
+    if let Some(version_or_url) = &requirement.version_or_url {
+        match version_or_url {
+            VersionOrUrl::VersionSpecifier(version_specifier) => {
+                write!(f, "{}", version_specifier.iter().format(","))?;
+            }
+            VersionOrUrl::Url(url) => {
+                // We add the space for markers later if necessary
+                if display_credentials {
+                    write!(f, " @ {}", url.displayable_with_credentials())?;
+                } else {
+                    write!(f, " @ {url}")?;
                 }
             }
         }
-        if let Some(marker) = self.requirement.marker.contents() {
-            write!(f, " ; {marker}")?;
-        }
-        Ok(())
     }
+    if let Some(marker) = requirement.marker.contents() {
+        write!(f, " ; {marker}")?;
+    }
+    Ok(())
 }
 
 /// <https://github.com/serde-rs/serde/issues/908#issuecomment-298027413>
@@ -253,7 +235,7 @@ impl<T: Pep508Url> Serialize for Requirement<T> {
     }
 }
 
-impl<T: Pep508Url> CacheKey for Requirement<T> {
+impl<T: Pep508Url + CacheKey> CacheKey for Requirement<T> {
     fn cache_key(&self, state: &mut CacheKeyHasher) {
         self.name.as_str().cache_key(state);
 
@@ -307,11 +289,12 @@ impl<T: Pep508Url> Requirement<T> {
     /// For example, given `flask >= 2.0.2`, calling `with_extra_marker("dotenv")` would return
     /// `flask >= 2.0.2 ; extra == "dotenv"`.
     #[must_use]
-    pub fn with_extra_marker(mut self, extra: &ExtraName) -> Self {
-        self.marker
+    pub fn with_extra_marker(mut self, extra: ExtraName) -> Self {
+        self.marker = self
+            .marker
             .and(MarkerTree::expression(MarkerExpression::Extra {
                 operator: ExtraOperator::Equal,
-                name: MarkerValueExtra::Extra(extra.clone()),
+                name: MarkerValueExtra::Extra(extra),
             }));
 
         self
@@ -327,18 +310,37 @@ impl<T: Pep508Url> Requirement<T> {
     }
 }
 
-/// Type to parse URLs from `name @ <url>` into. Defaults to [`Url`].
-pub trait Pep508Url: Display + Debug + Sized + CacheKey {
+/// The URL type parsed from `name @ <url>`.
+///
+/// [`Requirement`] uses [`VerbatimUrl`] by default. The implementation for [`url::Url`]
+/// requires the `unsafe-url` feature.
+///
+/// Requirements implement [`CacheKey`] only when their URL type does.
+#[cfg_attr(
+    not(feature = "unsafe-url"),
+    doc = r#"
+Without `unsafe-url`, requirements cannot use [`url::Url`]:
+
+```compile_fail
+use uv_pep508::Requirement;
+
+let _: Requirement<url::Url> = "demo @ https://example.com/demo.whl".parse().unwrap();
+```
+"#
+)]
+pub trait Pep508Url: Display + Debug + Sized {
     /// String to URL parsing error
     type Err: Error + Debug;
 
-    /// Parse a url from `name @ <url>`. Defaults to [`Url::parse_url`].
+    /// Parse a URL from `name @ <url>`.
     fn parse_url(url: &str, working_dir: Option<&Path>) -> Result<Self, Self::Err>;
 
     /// Returns a [`Display`] implementation that doesn't mask credentials.
     fn displayable_with_credentials(&self) -> impl Display;
 }
 
+#[cfg(feature = "unsafe-url")]
+#[expect(clippy::disallowed_types, reason = "Supports the opt-in raw URL API")]
 impl Pep508Url for Url {
     type Err = url::ParseError;
 
@@ -411,32 +413,11 @@ impl<T: Pep508Url> Requirement<T> {
             &mut TracingReporter,
         )
     }
-
-    /// Parse a [Dependency Specifier](https://packaging.python.org/en/latest/specifications/dependency-specifiers/)
-    /// with the given reporter for warnings.
-    pub fn parse_reporter(
-        input: &str,
-        working_dir: impl AsRef<Path>,
-        reporter: &mut impl Reporter,
-    ) -> Result<Self, Pep508Error<T>> {
-        parse_pep508_requirement(
-            &mut Cursor::new(input),
-            Some(working_dir.as_ref()),
-            reporter,
-        )
-    }
 }
 
 /// A list of [`ExtraName`] that can be attached to a [`Requirement`].
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub struct Extras(Vec<ExtraName>);
-
-impl Extras {
-    /// Parse a list of extras.
-    pub fn parse<T: Pep508Url>(input: &str) -> Result<Self, Pep508Error<T>> {
-        Ok(Self(parse_extras_cursor(&mut Cursor::new(input))?))
-    }
-}
 
 /// The actual version specifier or URL to install.
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -517,7 +498,7 @@ fn parse_name<T: Pep508Url>(cursor: &mut Cursor) -> Result<PackageName, Pep508Er
         return Err(Pep508Error {
             message: Pep508ErrorSource::String("Empty field is not allowed for PEP508".to_string()),
             start: 0,
-            len: 1,
+            len: cursor.clone().at(0).peek_char().map_or(1, char::len_utf8),
             input: cursor.to_string(),
         });
     }
@@ -589,7 +570,9 @@ fn looks_like_unnamed_requirement(cursor: &mut Cursor) -> bool {
 /// Returns `true` if a file looks like an archive.
 ///
 /// See <https://github.com/pypa/pip/blob/111eed14b6e9fba7c78a5ec2b7594812d17b5d2b/src/pip/_internal/utils/filetypes.py#L8>
-/// for the list of supported archive extensions.
+/// for the original list of supported archive extensions.
+///
+/// Observe that we're currently much stricter here, as we no longer accept bz2 or lzma variants.
 fn looks_like_archive(file: impl AsRef<Path>) -> bool {
     let file = file.as_ref();
 
@@ -605,8 +588,7 @@ fn looks_like_archive(file: impl AsRef<Path>) -> bool {
 
     matches!(
         (pre_extension, extension),
-        (_, "whl" | "tbz" | "txz" | "tlz" | "zip" | "tgz" | "tar")
-            | (Some("tar"), "bz2" | "xz" | "lz" | "lzma" | "gz")
+        (_, "whl" | "zip" | "tgz" | "tar") | (Some("tar"), "gz")
     )
 }
 
@@ -652,7 +634,7 @@ fn parse_extras_cursor<T: Pep508Url>(
                         "Expected either `,` (separating extras) or `]` (ending the extras section), found `{other}`"
                     )),
                     start: pos,
-                    len: 1,
+                    len: other.len_utf8(),
                     input: cursor.to_string(),
                 });
             }
@@ -709,6 +691,16 @@ fn parse_extras_cursor<T: Pep508Url>(
                 });
             }
             _ => {}
+        }
+        if let Some(last @ ('-' | '_' | '.')) = buffer.chars().last() {
+            return Err(Pep508Error {
+                message: Pep508ErrorSource::String(format!(
+                    "Extra name must end with an alphanumeric character, not `{last}`"
+                )),
+                start: cursor.pos() - last.len_utf8(),
+                len: last.len_utf8(),
+                input: cursor.to_string(),
+            });
         }
         // wsp* after the identifier
         cursor.eat_whitespace();
@@ -807,7 +799,7 @@ fn parse_url<T: Pep508Url>(
 /// - If the string ends with a closing bracket (`]`)...
 /// - Iterate backwards until you find the open bracket (`[`)...
 /// - But abort if you find another closing bracket (`]`) first.
-pub fn split_extras(given: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_extras(given: &str) -> Option<(&str, &str)> {
     let mut chars = given.char_indices().rev();
 
     // If the string ends with a closing bracket (`]`)...
@@ -841,7 +833,7 @@ fn parse_specifier<T: Pep508Url>(
 /// Such as `>=1.19,<2.0`, either delimited by the end of the specifier or a `;` for the marker part
 ///
 /// ```text
-/// version_one (wsp* ',' version_one)*
+/// version_one (wsp* ',' version_one)* (wsp* ',')?
 /// ```
 fn parse_version_specifier<T: Pep508Url>(
     cursor: &mut Cursor,
@@ -859,6 +851,11 @@ fn parse_version_specifier<T: Pep508Url>(
                 start = end + 1;
             }
             Some((_, ';')) | None => {
+                if buffer.trim().is_empty() && !specifiers.is_empty() {
+                    break Some(VersionOrUrl::VersionSpecifier(
+                        specifiers.into_iter().collect(),
+                    ));
+                }
                 let end = cursor.pos();
                 let specifier = parse_specifier(cursor, &buffer, start, end)?;
                 specifiers.push(specifier);
@@ -878,7 +875,7 @@ fn parse_version_specifier<T: Pep508Url>(
 /// Such as `(>=1.19,<2.0)`
 ///
 /// ```text
-/// '(' version_one (wsp* ',' version_one)* ')'
+/// '(' version_one (wsp* ',' version_one)* (wsp* ',')? ')'
 /// ```
 fn parse_version_specifier_parentheses<T: Pep508Url>(
     cursor: &mut Cursor,
@@ -900,6 +897,11 @@ fn parse_version_specifier_parentheses<T: Pep508Url>(
                 start = end + 1;
             }
             Some((end, ')')) => {
+                if buffer.trim().is_empty() && !specifiers.is_empty() {
+                    break Some(VersionOrUrl::VersionSpecifier(
+                        specifiers.into_iter().collect(),
+                    ));
+                }
                 let specifier = parse_specifier(cursor, &buffer, start, end)?;
                 specifiers.push(specifier);
                 break Some(VersionOrUrl::VersionSpecifier(specifiers.into_iter().collect()));
@@ -1007,10 +1009,12 @@ fn parse_pep508_requirement<T: Pep508Url>(
     // wsp*
     cursor.eat_whitespace();
     // quoted_marker?
-    let marker = if cursor.peek_char() == Some(';') {
-        // Skip past the semicolon
-        cursor.next();
-        marker::parse::parse_markers_cursor(cursor, reporter)?
+    let marker = if cursor.eat_char(';').is_some() {
+        cursor.eat_whitespace();
+        let context = marker::parse::MarkerContext::NamedRequirement {
+            marker_start: cursor.pos(),
+        };
+        marker::parse::parse_markers_cursor_with_context(cursor, context, reporter)?
     } else {
         None
     };
@@ -1084,10 +1088,12 @@ impl<T: Pep508Url + Display, D: rkyv::rancor::Fallible + ?Sized>
 mod tests {
     //! Half of these tests are copied from <https://github.com/pypa/packaging/pull/624>
 
-    use std::env;
     use std::str::FromStr;
 
     use insta::assert_snapshot;
+    use test_case::test_case;
+    #[cfg(feature = "unsafe-url")]
+    #[expect(clippy::disallowed_types, reason = "Exercises the opt-in raw URL API")]
     use url::Url;
 
     use uv_normalize::{ExtraName, InvalidNameError, PackageName};
@@ -1133,8 +1139,6 @@ mod tests {
             parse_pep508_err(""),
             @"
         Empty field is not allowed for PEP508
-
-        ^
         "
         );
     }
@@ -1166,7 +1170,7 @@ mod tests {
     #[test]
     fn basic_examples() {
         let input = r"requests[security,tests]==2.8.*,>=2.8.1 ; python_full_version < '2.7'";
-        let requests = Requirement::<Url>::from_str(input).unwrap();
+        let requests = Requirement::<VerbatimUrl>::from_str(input).unwrap();
         assert_eq!(input, requests.to_string());
         let expected = Requirement {
             name: PackageName::from_str("requests").unwrap(),
@@ -1205,32 +1209,62 @@ mod tests {
 
     #[test]
     fn leading_whitespace() {
-        let numpy = Requirement::<Url>::from_str(" numpy").unwrap();
+        let numpy = Requirement::<VerbatimUrl>::from_str(" numpy").unwrap();
         assert_eq!(numpy.name.as_ref(), "numpy");
     }
 
     #[test]
     fn parenthesized_single() {
-        let numpy = Requirement::<Url>::from_str("numpy ( >=1.19 )").unwrap();
+        let numpy = Requirement::<VerbatimUrl>::from_str("numpy ( >=1.19 )").unwrap();
         assert_eq!(numpy.name.as_ref(), "numpy");
     }
 
     #[test]
     fn parenthesized_double() {
-        let numpy = Requirement::<Url>::from_str("numpy ( >=1.19, <2.0 )").unwrap();
+        let numpy = Requirement::<VerbatimUrl>::from_str("numpy ( >=1.19, <2.0 )").unwrap();
         assert_eq!(numpy.name.as_ref(), "numpy");
     }
 
     #[test]
+    fn parenthesized_trailing_comma() {
+        let numpy = Requirement::<VerbatimUrl>::from_str("numpy(>=1.19,<2.0,)").unwrap();
+        assert_eq!(numpy.to_string(), "numpy>=1.19,<2.0");
+    }
+
+    #[test]
     fn versions_single() {
-        let numpy = Requirement::<Url>::from_str("numpy >=1.19 ").unwrap();
+        let numpy = Requirement::<VerbatimUrl>::from_str("numpy >=1.19 ").unwrap();
         assert_eq!(numpy.name.as_ref(), "numpy");
     }
 
     #[test]
     fn versions_double() {
-        let numpy = Requirement::<Url>::from_str("numpy >=1.19, <2.0 ").unwrap();
+        let numpy = Requirement::<VerbatimUrl>::from_str("numpy >=1.19, <2.0 ").unwrap();
         assert_eq!(numpy.name.as_ref(), "numpy");
+    }
+
+    #[test]
+    fn versions_trailing_comma() {
+        let numpy = Requirement::<VerbatimUrl>::from_str("numpy>=1.19,<2.0,").unwrap();
+        assert_eq!(numpy.to_string(), "numpy>=1.19,<2.0");
+
+        let numpy =
+            Requirement::<VerbatimUrl>::from_str("numpy >=1.19, <2.0, ; python_version < '3.13'")
+                .unwrap();
+        assert_eq!(
+            numpy.to_string(),
+            "numpy>=1.19,<2.0 ; python_full_version < '3.13'"
+        );
+    }
+
+    #[test_case("numpy>=1.19,,"; "double_trailing_comma")]
+    #[test_case("numpy(>=1.19,,)"; "parenthesized_double_trailing_comma")]
+    #[test_case("numpy(,)"; "comma_without_specifier")]
+    fn invalid_version_specifier_commas(input: &str) {
+        assert!(
+            Requirement::<VerbatimUrl>::from_str(input).is_err(),
+            "{input}"
+        );
     }
 
     #[test]
@@ -1357,14 +1391,54 @@ mod tests {
     }
 
     #[test]
+    fn error_extras_illegal_end() {
+        assert_snapshot!(
+            parse_pep508_err("foo[bar-]"),
+            @"
+        Extra name must end with an alphanumeric character, not `-`
+        foo[bar-]
+               ^
+        "
+        );
+        assert_snapshot!(
+            parse_pep508_err("foo[bar_]"),
+            @"
+        Extra name must end with an alphanumeric character, not `_`
+        foo[bar_]
+               ^
+        "
+        );
+        assert_snapshot!(
+            parse_pep508_err("foo[bar.]"),
+            @"
+        Extra name must end with an alphanumeric character, not `.`
+        foo[bar.]
+               ^
+        "
+        );
+    }
+
+    #[test]
+    fn error_unicode_after_extra() {
+        assert_snapshot!(
+            parse_pep508_err("foo[bar α]"),
+            @"
+        Expected either `,` (separating extras) or `]` (ending the extras section), found `α`
+        foo[bar α]
+                ^
+        "
+        );
+    }
+
+    #[test]
     fn error_extras1() {
-        let numpy = Requirement::<Url>::from_str("black[d]").unwrap();
+        let numpy = Requirement::<VerbatimUrl>::from_str("black[d]").unwrap();
         assert_eq!(*numpy.extras, [ExtraName::from_str("d").unwrap()]);
     }
 
     #[test]
     fn error_extras2() {
-        let numpy = Requirement::<Url>::from_str("black[d,jupyter]").unwrap();
+        let numpy = Requirement::<VerbatimUrl>::from_str("black[d,jupyter]").unwrap();
         assert_eq!(
             *numpy.extras,
             [
@@ -1376,13 +1450,13 @@ mod tests {
 
     #[test]
     fn empty_extras() {
-        let black = Requirement::<Url>::from_str("black[]").unwrap();
+        let black = Requirement::<VerbatimUrl>::from_str("black[]").unwrap();
         assert_eq!(*black.extras, []);
     }
 
     #[test]
     fn empty_extras_with_spaces() {
-        let black = Requirement::<Url>::from_str("black[  ]").unwrap();
+        let black = Requirement::<VerbatimUrl>::from_str("black[  ]").unwrap();
         assert_eq!(*black.extras, []);
     }
 
@@ -1444,15 +1518,38 @@ mod tests {
             name: PackageName::from_str("pip").unwrap(),
             extras: Box::new([]),
             marker: MarkerTree::TRUE,
-            version_or_url: Some(VersionOrUrl::Url(Url::parse(url).unwrap())),
+            version_or_url: Some(VersionOrUrl::Url(VerbatimUrl::parse_url(url).unwrap())),
             origin: None,
         };
         assert_eq!(pip_url, expected);
     }
 
     #[test]
+    #[cfg(feature = "unsafe-url")]
+    #[expect(clippy::disallowed_types, reason = "Exercises the opt-in raw URL API")]
+    fn raw_url_requirement() {
+        let requirement = Requirement::<Url>::from_str(
+            "demo @ https://user:password@EXAMPLE.COM/demo.whl?sig=signature",
+        )
+        .unwrap();
+        assert_snapshot!(requirement, @"demo @ https://user:password@example.com/demo.whl?sig=signature");
+    }
+
+    #[test]
+    #[cfg(feature = "unsafe-url")]
+    #[expect(clippy::disallowed_types, reason = "Exercises the opt-in raw URL API")]
+    fn raw_url_error() {
+        let error = Requirement::<Url>::from_str("demo @ not-a-url").unwrap_err();
+        assert_snapshot!(error, @"
+        relative URL without a base
+        demo @ not-a-url
+               ^^^^^^^^^
+        ");
+    }
+
+    #[test]
     fn test_marker_parsing() {
-        let marker = r#"python_version == "2.7" and (sys_platform == "win32" or (os_name == "linux" and implementation_name == 'cpython'))"#;
+        let marker = r#"python_version == "2.7" and(sys_platform == "win32" or(os_name == "linux" and implementation_name == 'cpython'))"#;
         let actual = parse::parse_markers_cursor::<VerbatimUrl>(
             &mut Cursor::new(marker),
             &mut TracingReporter,
@@ -1460,17 +1557,17 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        let mut a = MarkerTree::expression(MarkerExpression::Version {
+        let a = MarkerTree::expression(MarkerExpression::Version {
             key: MarkerValueVersion::PythonVersion,
             specifier: VersionSpecifier::from_pattern(Operator::Equal, "2.7".parse().unwrap())
                 .unwrap(),
         });
-        let mut b = MarkerTree::expression(MarkerExpression::String {
+        let b = MarkerTree::expression(MarkerExpression::String {
             key: MarkerValueString::SysPlatform,
             operator: MarkerOperator::Equal,
             value: arcstr::literal!("win32"),
         });
-        let mut c = MarkerTree::expression(MarkerExpression::String {
+        let c = MarkerTree::expression(MarkerExpression::String {
             key: MarkerValueString::OsName,
             operator: MarkerOperator::Equal,
             value: arcstr::literal!("linux"),
@@ -1481,16 +1578,41 @@ mod tests {
             value: arcstr::literal!("cpython"),
         });
 
-        c.and(d);
-        b.or(c);
-        a.and(b);
+        let c = c.and(d);
+        let b = b.or(c);
+        let a = a.and(b);
 
         assert_eq!(a, actual);
     }
 
     #[test]
     fn name_and_marker() {
-        Requirement::<Url>::from_str(r#"numpy; sys_platform == "win32" or (os_name == "linux" and implementation_name == 'cpython')"#).unwrap();
+        Requirement::<VerbatimUrl>::from_str(r#"numpy; sys_platform == "win32" or (os_name == "linux" and implementation_name == 'cpython')"#).unwrap();
+    }
+
+    #[test]
+    fn reversed_compatible_release_string_marker() {
+        let requirement =
+            Requirement::<VerbatimUrl>::from_str(r#"foo; "3" ~= sys_platform"#).unwrap();
+
+        assert_eq!(requirement.to_string(), "foo");
+    }
+
+    #[test]
+    fn error_marker_nesting() {
+        let marker =
+            "(((((((((((((((((((((((((((((((((os_name == 'nt')))))))))))))))))))))))))))))))))";
+        let error = parse_pep508_err(&format!("demo; {marker}"));
+        assert_snapshot!(error, @"
+        Exceeded maximum marker nesting depth of 32
+        (((((((((((((((((((((((((((((((((os_name == 'nt')))))))))))))))))))))))))))))))))
+                                        ^
+        ");
+
+        let url = "https://user:password@example.org/demo.whl";
+        assert_eq!(parse_pep508_err(&format!("demo @ {url} ; {marker}")), error);
+        #[cfg(feature = "non-pep508-extensions")]
+        assert_eq!(parse_unnamed_err(&format!("{url} ; {marker}")), error);
     }
 
     #[test]
@@ -1716,6 +1838,18 @@ mod tests {
     }
 
     #[test]
+    fn error_non_ascii_after_marker() {
+        assert_snapshot!(
+            parse_pep508_err(r#"foo; python_version == "3.12" αx"#),
+            @r#"
+        Unexpected character 'α', expected 'and', 'or' or end of input
+        foo; python_version == "3.12" αx
+                                      ^^
+        "#
+        );
+    }
+
+    #[test]
     fn error_markers_inpython_version() {
         assert_snapshot!(
             parse_pep508_err("name; '3.6'inpython_version"),
@@ -1813,91 +1947,83 @@ mod tests {
     }
 
     /// Check that the relative path support feature toggle works.
-    #[test]
     #[cfg(feature = "non-pep508-extensions")]
-    fn non_pep508_paths() {
-        let requirements = &[
-            "foo @ file://./foo",
-            "foo @ file://foo-3.0.0-py3-none-any.whl",
-            "foo @ file:foo-3.0.0-py3-none-any.whl",
-            "foo @ ./foo-3.0.0-py3-none-any.whl",
-        ];
-        let cwd = env::current_dir().unwrap();
-
-        for requirement in requirements {
-            assert_eq!(
-                Requirement::<VerbatimUrl>::parse(requirement, &cwd).is_ok(),
-                cfg!(feature = "non-pep508-extensions"),
-                "{}: {:?}",
-                requirement,
-                Requirement::<VerbatimUrl>::parse(requirement, &cwd)
-            );
-        }
+    #[test_case("foo @ file://./foo"; "relative_directory_url")]
+    #[test_case("foo @ file://foo-3.0.0-py3-none-any.whl"; "relative_wheel_with_authority")]
+    #[test_case("foo @ file:foo-3.0.0-py3-none-any.whl"; "relative_wheel_url")]
+    #[test_case("foo @ ./foo-3.0.0-py3-none-any.whl"; "relative_wheel_path")]
+    fn non_pep508_paths(requirement: &str) {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            Requirement::<VerbatimUrl>::parse(requirement, &cwd).is_ok(),
+            cfg!(feature = "non-pep508-extensions"),
+            "{}: {:?}",
+            requirement,
+            Requirement::<VerbatimUrl>::parse(requirement, &cwd)
+        );
     }
 
     #[test]
     fn no_space_after_operator() {
-        let requirement = Requirement::<Url>::from_str("pytest;python_version<='4.0'").unwrap();
+        let requirement =
+            Requirement::<VerbatimUrl>::from_str("pytest;python_version<='4.0'").unwrap();
         assert_eq!(
             requirement.to_string(),
             "pytest ; python_full_version < '4.1'"
         );
 
-        let requirement = Requirement::<Url>::from_str("pytest;'4.0'>=python_version").unwrap();
+        let requirement =
+            Requirement::<VerbatimUrl>::from_str("pytest;'4.0'>=python_version").unwrap();
         assert_eq!(
             requirement.to_string(),
             "pytest ; python_full_version < '4.1'"
         );
     }
 
-    #[test]
     #[cfg(feature = "non-pep508-extensions")]
-    fn path_with_fragment() {
-        let requirements = if cfg!(windows) {
-            &[
-                "wheel @ file:///C:/Users/ferris/wheel-0.42.0.whl#hash=somehash",
-                "wheel @ C:/Users/ferris/wheel-0.42.0.whl#hash=somehash",
-            ]
+    #[test_case("file://"; "file_url")]
+    #[test_case(""; "absolute_path")]
+    fn path_with_fragment(scheme: &str) {
+        let prefix = if cfg!(windows) {
+            if scheme.is_empty() { "C:" } else { "/C:" }
         } else {
-            &[
-                "wheel @ file:///Users/ferris/wheel-0.42.0.whl#hash=somehash",
-                "wheel @ /Users/ferris/wheel-0.42.0.whl#hash=somehash",
-            ]
+            ""
+        };
+        let requirement =
+            format!("wheel @ {scheme}{prefix}/Users/ferris/wheel-0.42.0.whl#hash=somehash");
+
+        // Extract the URL.
+        let Some(VersionOrUrl::Url(url)) = Requirement::<VerbatimUrl>::from_str(&requirement)
+            .unwrap()
+            .version_or_url
+        else {
+            unreachable!("Expected a URL")
         };
 
-        for requirement in requirements {
-            // Extract the URL.
-            let Some(VersionOrUrl::Url(url)) = Requirement::<VerbatimUrl>::from_str(requirement)
-                .unwrap()
-                .version_or_url
-            else {
-                unreachable!("Expected a URL")
-            };
-
-            // Assert that the fragment and path have been separated correctly.
-            assert_eq!(url.fragment(), Some("hash=somehash"));
-            assert!(
-                url.path().ends_with("/Users/ferris/wheel-0.42.0.whl"),
-                "Expected the path to end with `/Users/ferris/wheel-0.42.0.whl`, found `{}`",
-                url.path()
-            );
-        }
+        // Assert that the fragment and path have been separated correctly.
+        assert_eq!(url.fragment(), Some("hash=somehash"));
+        assert!(
+            url.path().ends_with("/Users/ferris/wheel-0.42.0.whl"),
+            "Expected the path to end with `/Users/ferris/wheel-0.42.0.whl`, found `{}`",
+            url.path()
+        );
     }
 
     #[test]
     fn add_extra_marker() -> Result<(), InvalidNameError> {
-        let requirement = Requirement::<Url>::from_str("pytest").unwrap();
-        let expected = Requirement::<Url>::from_str("pytest; extra == 'dotenv'").unwrap();
-        let actual = requirement.with_extra_marker(&ExtraName::from_str("dotenv")?);
+        let requirement = Requirement::<VerbatimUrl>::from_str("pytest").unwrap();
+        let expected = Requirement::<VerbatimUrl>::from_str("pytest; extra == 'dotenv'").unwrap();
+        let actual = requirement.with_extra_marker(ExtraName::from_str("dotenv")?);
         assert_eq!(actual, expected);
 
-        let requirement = Requirement::<Url>::from_str("pytest; '4.0' >= python_version").unwrap();
+        let requirement =
+            Requirement::<VerbatimUrl>::from_str("pytest; '4.0' >= python_version").unwrap();
         let expected =
             Requirement::from_str("pytest; '4.0' >= python_version and extra == 'dotenv'").unwrap();
-        let actual = requirement.with_extra_marker(&ExtraName::from_str("dotenv")?);
+        let actual = requirement.with_extra_marker(ExtraName::from_str("dotenv")?);
         assert_eq!(actual, expected);
 
-        let requirement = Requirement::<Url>::from_str(
+        let requirement = Requirement::<VerbatimUrl>::from_str(
             "pytest; '4.0' >= python_version or sys_platform == 'win32'",
         )
         .unwrap();
@@ -1905,7 +2031,7 @@ mod tests {
             "pytest; ('4.0' >= python_version or sys_platform == 'win32') and extra == 'dotenv'",
         )
         .unwrap();
-        let actual = requirement.with_extra_marker(&ExtraName::from_str("dotenv")?);
+        let actual = requirement.with_extra_marker(ExtraName::from_str("dotenv")?);
         assert_eq!(actual, expected);
 
         Ok(())

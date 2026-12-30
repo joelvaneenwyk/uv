@@ -1,8 +1,8 @@
 use std::{io::Write, process::Stdio};
 use tokio::process::Command;
 use tracing::{debug, instrument, trace, warn};
-use uv_redacted::DisplaySafeUrl;
-use uv_warnings::warn_user_once;
+use uv_redacted::SafeUrl;
+use uv_warnings::{warn_user_once, warn_user_once_with_chain};
 
 use crate::credentials::Credentials;
 
@@ -24,14 +24,14 @@ pub enum Error {
     Keyring(#[from] uv_keyring::Error),
 
     #[error("The '{0}' keyring provider does not support storing credentials")]
-    StoreUnsupported(KeyringProviderBackend),
+    StoreUnsupported(&'static str),
 
     #[error("The '{0}' keyring provider does not support removing credentials")]
-    RemoveUnsupported(KeyringProviderBackend),
+    RemoveUnsupported(&'static str),
 }
 
-#[derive(Debug, Clone)]
-pub enum KeyringProviderBackend {
+#[derive(Debug)]
+enum KeyringProviderBackend {
     /// Use a native system keyring integration for credentials.
     Native,
     /// Use the external `keyring` command for credentials.
@@ -40,20 +40,26 @@ pub enum KeyringProviderBackend {
     Dummy(Vec<(String, &'static str, &'static str)>),
 }
 
+impl KeyringProviderBackend {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Subprocess => "subprocess",
+            #[cfg(test)]
+            Self::Dummy(_) => "dummy",
+        }
+    }
+}
+
 impl std::fmt::Display for KeyringProviderBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Native => write!(f, "native"),
-            Self::Subprocess => write!(f, "subprocess"),
-            #[cfg(test)]
-            Self::Dummy(_) => write!(f, "dummy"),
-        }
+        f.write_str(self.name())
     }
 }
 
 impl KeyringProvider {
     /// Create a new [`KeyringProvider::Native`].
-    pub fn native() -> Self {
+    pub(crate) fn native() -> Self {
         Self {
             backend: KeyringProviderBackend::Native,
         }
@@ -66,21 +72,17 @@ impl KeyringProvider {
         }
     }
 
-    /// Store credentials for the given [`DisplaySafeUrl`] to the keyring.
+    /// Store credentials for the given [`SafeUrl`] to the keyring.
     ///
-    /// Only [`KeyringProviderBackend::Native`] is supported at this time.
+    /// Only the native keyring provider is supported at this time.
     #[instrument(skip_all, fields(url = % url.to_string(), username))]
-    pub async fn store(
-        &self,
-        url: &DisplaySafeUrl,
-        credentials: &Credentials,
-    ) -> Result<bool, Error> {
+    pub async fn store(&self, url: &SafeUrl, credentials: &Credentials) -> Result<bool, Error> {
         let Some(username) = credentials.username() else {
-            trace!("Unable to store credentials in keyring for {url} due to missing username");
+            trace!("Unable to store credentials in keyring for `{url}` due to missing username");
             return Ok(false);
         };
         let Some(password) = credentials.password() else {
-            trace!("Unable to store credentials in keyring for {url} due to missing password");
+            trace!("Unable to store credentials in keyring for `{url}` due to missing password");
             return Ok(false);
         };
 
@@ -101,7 +103,7 @@ impl KeyringProvider {
             }
             target
         } else {
-            url.to_string()
+            url.as_str().to_owned()
         };
 
         match &self.backend {
@@ -109,16 +111,14 @@ impl KeyringProvider {
                 self.store_native(&target, username, password).await?;
                 Ok(true)
             }
-            KeyringProviderBackend::Subprocess => {
-                Err(Error::StoreUnsupported(self.backend.clone()))
-            }
+            KeyringProviderBackend::Subprocess => Err(Error::StoreUnsupported(self.backend.name())),
             #[cfg(test)]
-            KeyringProviderBackend::Dummy(_) => Err(Error::StoreUnsupported(self.backend.clone())),
+            KeyringProviderBackend::Dummy(_) => Err(Error::StoreUnsupported(self.backend.name())),
         }
     }
 
     /// Store credentials to the system keyring.
-    #[instrument(skip(self))]
+    #[instrument(skip_all, fields(service = ?service, username = ?username))]
     async fn store_native(
         &self,
         service: &str,
@@ -131,11 +131,11 @@ impl KeyringProvider {
         Ok(())
     }
 
-    /// Remove credentials for the given [`DisplaySafeUrl`] and username from the keyring.
+    /// Remove credentials for the given [`SafeUrl`] and username from the keyring.
     ///
-    /// Only [`KeyringProviderBackend::Native`] is supported at this time.
+    /// Only the native keyring provider is supported at this time.
     #[instrument(skip_all, fields(url = % url.to_string(), username))]
-    pub async fn remove(&self, url: &DisplaySafeUrl, username: &str) -> Result<(), Error> {
+    pub async fn remove(&self, url: &SafeUrl, username: &str) -> Result<(), Error> {
         // Ensure we strip credentials from the URL before storing
         let url = url.without_credentials();
 
@@ -153,7 +153,7 @@ impl KeyringProvider {
             }
             target
         } else {
-            url.to_string()
+            url.as_str().to_owned()
         };
 
         match &self.backend {
@@ -162,10 +162,10 @@ impl KeyringProvider {
                 Ok(())
             }
             KeyringProviderBackend::Subprocess => {
-                Err(Error::RemoveUnsupported(self.backend.clone()))
+                Err(Error::RemoveUnsupported(self.backend.name()))
             }
             #[cfg(test)]
-            KeyringProviderBackend::Dummy(_) => Err(Error::RemoveUnsupported(self.backend.clone())),
+            KeyringProviderBackend::Dummy(_) => Err(Error::RemoveUnsupported(self.backend.name())),
         }
     }
 
@@ -184,12 +184,12 @@ impl KeyringProvider {
         Ok(())
     }
 
-    /// Fetch credentials for the given [`Url`] from the keyring.
+    /// Fetch credentials for the given [`SafeUrl`] from the keyring.
     ///
     /// Returns [`None`] if no password was found for the username or if any errors
     /// are encountered in the keyring backend.
     #[instrument(skip_all, fields(url = % url.to_string(), username))]
-    pub async fn fetch(&self, url: &DisplaySafeUrl, username: Option<&str>) -> Option<Credentials> {
+    pub async fn fetch(&self, url: &SafeUrl, username: Option<&str>) -> Option<Credentials> {
         // Validate the request
         debug_assert!(
             url.host_str().is_some(),
@@ -200,13 +200,13 @@ impl KeyringProvider {
             "Should only use keyring for URLs without a password"
         );
         debug_assert!(
-            !username.map(str::is_empty).unwrap_or(false),
+            username.is_none_or(|username| !username.is_empty()),
             "Should only use keyring with a non-empty username"
         );
 
         // Check the full URL first
         // <https://github.com/pypa/pip/blob/ae5fff36b0aad6e5e0037884927eaa29163c0611/src/pip/_internal/network/auth.py#L376C1-L379C14>
-        trace!("Checking keyring for URL {url}");
+        trace!("Checking keyring for URL `{url}`");
         let mut credentials = match self.backend {
             KeyringProviderBackend::Native => self.fetch_native(url.as_str(), username).await,
             KeyringProviderBackend::Subprocess => {
@@ -309,8 +309,11 @@ impl KeyringProvider {
                 .ok()?;
 
             let (username, password) = if let Some(username) = username {
-                // We're only expecting a password
-                let password = output.trim_end();
+                // `keyring get` prints the password with a trailing newline.
+                let password = output
+                    .strip_suffix("\r\n")
+                    .or_else(|| output.strip_suffix('\n'))
+                    .unwrap_or(&output);
                 (username, password)
             } else {
                 // We're expecting a username and password
@@ -340,7 +343,8 @@ impl KeyringProvider {
                 // N.B. We do not show the `service_name` here because we'll show the warning twice
                 //      otherwise, once for the URL and once for the realm.
                 warn_user_once!(
-                    "Attempted to fetch credentials using the `keyring` command, but it does not support `--mode creds`; upgrade to `keyring>=v25.2.1` or provide a username"
+                    "Attempted to fetch credentials using the `keyring` command, but it does not support `--mode creds`";
+                    hint: "Upgrade to `keyring>=v25.2.1` or provide a username",
                 );
             } else if username.is_none() {
                 // If we captured stderr, display it in case it's helpful to the user
@@ -367,8 +371,12 @@ impl KeyringProvider {
                 debug!("No entry found in system keyring for {service}");
             }
             Err(err) => {
-                warn_user_once!(
-                    "Unable to fetch credentials for {service} from system keyring: {err}"
+                warn_user_once_with_chain!(
+                    anyhow::Error::from(err)
+                        .context(format!(
+                            "Unable to fetch credentials for {service} from system keyring"
+                        ))
+                        .as_ref()
                 );
             }
         }
@@ -392,7 +400,10 @@ impl KeyringProvider {
 
     /// Create a new provider with [`KeyringProviderBackend::Dummy`].
     #[cfg(test)]
-    pub fn dummy<S: Into<String>, T: IntoIterator<Item = (S, &'static str, &'static str)>>(
+    pub(crate) fn dummy<
+        S: Into<String>,
+        T: IntoIterator<Item = (S, &'static str, &'static str)>,
+    >(
         iter: T,
     ) -> Self {
         Self {
@@ -406,7 +417,7 @@ impl KeyringProvider {
 
     /// Create a new provider with no credentials available.
     #[cfg(test)]
-    pub fn empty() -> Self {
+    fn empty() -> Self {
         Self {
             backend: KeyringProviderBackend::Dummy(Vec::new()),
         }
@@ -416,68 +427,57 @@ impl KeyringProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::FutureExt;
-    use url::Url;
 
     #[tokio::test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "Should only use keyring for URLs with host")
+    )]
     async fn fetch_url_no_host() {
-        let url = Url::parse("file:/etc/bin/").unwrap();
+        let url = SafeUrl::parse("file:/etc/bin/").unwrap();
         let keyring = KeyringProvider::empty();
         // Panics due to debug assertion; returns `None` in production
-        let fetch = keyring.fetch(DisplaySafeUrl::ref_cast(&url), Some("user"));
-        if cfg!(debug_assertions) {
-            let result = std::panic::AssertUnwindSafe(fetch).catch_unwind().await;
-            assert!(result.is_err());
-        } else {
-            assert_eq!(fetch.await, None);
-        }
+        assert_eq!(keyring.fetch(&url, Some("user")).await, None);
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "Should only use keyring for URLs without a password")
+    )]
     async fn fetch_url_with_password() {
-        let url = Url::parse("https://user:password@example.com").unwrap();
+        let url = SafeUrl::parse("https://user:password@example.com").unwrap();
         let keyring = KeyringProvider::empty();
         // Panics due to debug assertion; returns `None` in production
-        let fetch = keyring.fetch(DisplaySafeUrl::ref_cast(&url), Some(url.username()));
-        if cfg!(debug_assertions) {
-            let result = std::panic::AssertUnwindSafe(fetch).catch_unwind().await;
-            assert!(result.is_err());
-        } else {
-            assert_eq!(fetch.await, None);
-        }
+        assert_eq!(keyring.fetch(&url, Some(url.username())).await, None);
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "Should only use keyring with a non-empty username")
+    )]
     async fn fetch_url_with_empty_username() {
-        let url = Url::parse("https://example.com").unwrap();
+        let url = SafeUrl::parse("https://example.com").unwrap();
         let keyring = KeyringProvider::empty();
         // Panics due to debug assertion; returns `None` in production
-        let fetch = keyring.fetch(DisplaySafeUrl::ref_cast(&url), Some(url.username()));
-        if cfg!(debug_assertions) {
-            let result = std::panic::AssertUnwindSafe(fetch).catch_unwind().await;
-            assert!(result.is_err());
-        } else {
-            assert_eq!(fetch.await, None);
-        }
+        assert_eq!(keyring.fetch(&url, Some(url.username())).await, None);
     }
 
     #[tokio::test]
     async fn fetch_url_no_auth() {
-        let url = Url::parse("https://example.com").unwrap();
-        let url = DisplaySafeUrl::ref_cast(&url);
+        let url = SafeUrl::parse("https://example.com").unwrap();
         let keyring = KeyringProvider::empty();
-        let credentials = keyring.fetch(url, Some("user"));
+        let credentials = keyring.fetch(&url, Some("user"));
         assert!(credentials.await.is_none());
     }
 
     #[tokio::test]
     async fn fetch_url() {
-        let url = Url::parse("https://example.com").unwrap();
+        let url = SafeUrl::parse("https://example.com").unwrap();
         let keyring = KeyringProvider::dummy([(url.host_str().unwrap(), "user", "password")]);
         assert_eq!(
-            keyring
-                .fetch(DisplaySafeUrl::ref_cast(&url), Some("user"))
-                .await,
+            keyring.fetch(&url, Some("user")).await,
             Some(Credentials::basic(
                 Some("user".to_string()),
                 Some("password".to_string())
@@ -485,10 +485,7 @@ mod tests {
         );
         assert_eq!(
             keyring
-                .fetch(
-                    DisplaySafeUrl::ref_cast(&url.join("test").unwrap()),
-                    Some("user")
-                )
+                .fetch(&url.join("test").unwrap(), Some("user"))
                 .await,
             Some(Credentials::basic(
                 Some("user".to_string()),
@@ -499,49 +496,35 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_url_no_match() {
-        let url = Url::parse("https://example.com").unwrap();
+        let url = SafeUrl::parse("https://example.com").unwrap();
         let keyring = KeyringProvider::dummy([("other.com", "user", "password")]);
-        let credentials = keyring
-            .fetch(DisplaySafeUrl::ref_cast(&url), Some("user"))
-            .await;
+        let credentials = keyring.fetch(&url, Some("user")).await;
         assert_eq!(credentials, None);
     }
 
     #[tokio::test]
     async fn fetch_url_prefers_url_to_host() {
-        let url = Url::parse("https://example.com/").unwrap();
+        let url = SafeUrl::parse("https://example.com/").unwrap();
         let keyring = KeyringProvider::dummy([
             (url.join("foo").unwrap().as_str(), "user", "password"),
             (url.host_str().unwrap(), "user", "other-password"),
         ]);
         assert_eq!(
-            keyring
-                .fetch(
-                    DisplaySafeUrl::ref_cast(&url.join("foo").unwrap()),
-                    Some("user")
-                )
-                .await,
+            keyring.fetch(&url.join("foo").unwrap(), Some("user")).await,
             Some(Credentials::basic(
                 Some("user".to_string()),
                 Some("password".to_string())
             ))
         );
         assert_eq!(
-            keyring
-                .fetch(DisplaySafeUrl::ref_cast(&url), Some("user"))
-                .await,
+            keyring.fetch(&url, Some("user")).await,
             Some(Credentials::basic(
                 Some("user".to_string()),
                 Some("other-password".to_string())
             ))
         );
         assert_eq!(
-            keyring
-                .fetch(
-                    DisplaySafeUrl::ref_cast(&url.join("bar").unwrap()),
-                    Some("user")
-                )
-                .await,
+            keyring.fetch(&url.join("bar").unwrap(), Some("user")).await,
             Some(Credentials::basic(
                 Some("user".to_string()),
                 Some("other-password".to_string())
@@ -551,11 +534,9 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_url_username() {
-        let url = Url::parse("https://example.com").unwrap();
+        let url = SafeUrl::parse("https://example.com").unwrap();
         let keyring = KeyringProvider::dummy([(url.host_str().unwrap(), "user", "password")]);
-        let credentials = keyring
-            .fetch(DisplaySafeUrl::ref_cast(&url), Some("user"))
-            .await;
+        let credentials = keyring.fetch(&url, Some("user")).await;
         assert_eq!(
             credentials,
             Some(Credentials::basic(
@@ -567,9 +548,9 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_url_no_username() {
-        let url = Url::parse("https://example.com").unwrap();
+        let url = SafeUrl::parse("https://example.com").unwrap();
         let keyring = KeyringProvider::dummy([(url.host_str().unwrap(), "user", "password")]);
-        let credentials = keyring.fetch(DisplaySafeUrl::ref_cast(&url), None).await;
+        let credentials = keyring.fetch(&url, None).await;
         assert_eq!(
             credentials,
             Some(Credentials::basic(
@@ -581,18 +562,14 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_url_username_no_match() {
-        let url = Url::parse("https://example.com").unwrap();
+        let url = SafeUrl::parse("https://example.com").unwrap();
         let keyring = KeyringProvider::dummy([(url.host_str().unwrap(), "foo", "password")]);
-        let credentials = keyring
-            .fetch(DisplaySafeUrl::ref_cast(&url), Some("bar"))
-            .await;
+        let credentials = keyring.fetch(&url, Some("bar")).await;
         assert_eq!(credentials, None);
 
         // Still fails if we have `foo` in the URL itself
-        let url = Url::parse("https://foo@example.com").unwrap();
-        let credentials = keyring
-            .fetch(DisplaySafeUrl::ref_cast(&url), Some("bar"))
-            .await;
+        let url = SafeUrl::parse("https://foo@example.com").unwrap();
+        let credentials = keyring.fetch(&url, Some("bar")).await;
         assert_eq!(credentials, None);
     }
 
@@ -600,11 +577,9 @@ mod tests {
     async fn fetch_http_scheme_host_fallback() {
         // When credentials are stored with scheme included (e.g., `http://host:port`),
         // the fetch should find them via the `scheme://host:port` fallback.
-        let url = Url::parse("http://127.0.0.1:8080/basic-auth/simple/anyio/").unwrap();
+        let url = SafeUrl::parse("http://127.0.0.1:8080/basic-auth/simple/anyio/").unwrap();
         let keyring = KeyringProvider::dummy([("http://127.0.0.1:8080", "user", "password")]);
-        let credentials = keyring
-            .fetch(DisplaySafeUrl::ref_cast(&url), Some("user"))
-            .await;
+        let credentials = keyring.fetch(&url, Some("user")).await;
         assert_eq!(
             credentials,
             Some(Credentials::basic(
@@ -617,11 +592,9 @@ mod tests {
     #[tokio::test]
     async fn fetch_http_scheme_host_no_cross_scheme() {
         // Credentials stored under `http://` should not be returned for `https://` requests.
-        let url = Url::parse("https://127.0.0.1:8080/basic-auth/simple/anyio/").unwrap();
+        let url = SafeUrl::parse("https://127.0.0.1:8080/basic-auth/simple/anyio/").unwrap();
         let keyring = KeyringProvider::dummy([("http://127.0.0.1:8080", "user", "password")]);
-        let credentials = keyring
-            .fetch(DisplaySafeUrl::ref_cast(&url), Some("user"))
-            .await;
+        let credentials = keyring.fetch(&url, Some("user")).await;
         assert_eq!(credentials, None);
     }
 }

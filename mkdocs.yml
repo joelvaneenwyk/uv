@@ -59,6 +59,9 @@ markdown_extensions:
       custom_checkbox: true
   - pymdownx.highlight:
       anchor_linenums: true
+      extend_pygments_lang:
+        - name: requirements
+          lang: python
   - pymdownx.tabbed:
       alternate_style: true
 plugins:
@@ -84,6 +87,7 @@ plugins:
         "configuration/environment.md": "reference/environment.md"
         "guides/export.md": "concepts/projects/export.md"
         "guides/integration/dependency-bots.md": "guides/integration/renovate.md"
+        "guides/integration/alternative-indexes.md": "concepts/authentication/third-party.md"
   - llmstxt:
       markdown_description: |
         You can use uv to install Python dependencies, run scripts, manage virtual environments,
@@ -117,7 +121,11 @@ plugins:
           - guides/integration/pre-commit.md
           - guides/integration/pytorch.md
           - guides/integration/fastapi.md
-          - guides/integration/alternative-indexes.md
+          - guides/integration/bazel.md
+          - guides/integration/azure.md
+          - guides/integration/google.md
+          - guides/integration/aws.md
+          - guides/integration/jfrog.md
           - guides/integration/renovate.md
           - guides/integration/dependabot.md
           - guides/integration/aws-lambda.md
@@ -155,6 +163,7 @@ plugins:
           - reference/storage.md
           - reference/environment.md
           - reference/installer.md
+          - reference/contributing.md
 extra_css:
   - stylesheets/extra.css
 extra_javascript:
@@ -199,7 +208,11 @@ nav:
           - Pre-commit: guides/integration/pre-commit.md
           - PyTorch: guides/integration/pytorch.md
           - FastAPI: guides/integration/fastapi.md
-          - Alternative indexes: guides/integration/alternative-indexes.md
+          - Bazel: guides/integration/bazel.md
+          - Azure Artifacts: guides/integration/azure.md
+          - Google Artifact Registry: guides/integration/google.md
+          - AWS CodeArtifact: guides/integration/aws.md
+          - JFrog Artifactory: guides/integration/jfrog.md
           - Renovate: guides/integration/renovate.md
           - Dependabot: guides/integration/dependabot.md
           - AWS Lambda: guides/integration/aws-lambda.md
@@ -253,9 +266,11 @@ nav:
           - reference/troubleshooting/index.md
           - Build failures: reference/troubleshooting/build-failures.md
           - Reproducible examples: reference/troubleshooting/reproducible-examples.md
+      - Contributing: reference/contributing.md
       - Internals:
           - reference/internals/index.md
           - Resolver: reference/internals/resolver.md
+          - Workspace Metadata: reference/internals/metadata.md
       - Benchmarks: reference/benchmarks.md
       - Policies:
           - reference/policies/index.md

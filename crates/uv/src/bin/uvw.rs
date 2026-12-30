@@ -6,15 +6,19 @@ use std::process::{Command, ExitCode, ExitStatus};
 
 /// Spawns a command exec style.
 fn exec_spawn(cmd: &mut Command) -> std::io::Result<Infallible> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        Err(err)
-    }
-    #[cfg(windows)]
-    {
-        uv_windows::spawn_child(cmd, true)
+    cfg_select! {
+        unix => {
+            use std::os::unix::process::CommandExt;
+            let err = cmd.exec();
+            Err(err)
+        },
+        windows => {
+            // When a batch file runs `start uvw`, cmd.exe can exit before the GUI opens.
+            // Initializing GUI state in uvw helps Windows recognize the foreground launch.
+            // See: <https://github.com/astral-sh/uv/issues/19156>
+            uv_windows::ensure_gui_thread();
+            uv_windows::spawn_child(cmd, true)
+        }
     }
 }
 

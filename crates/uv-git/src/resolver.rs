@@ -3,13 +3,12 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use dashmap::DashMap;
-use dashmap::mapref::one::Ref;
 use fs_err::tokio as fs;
+use papaya::{HashMap, ResizeMode};
 use reqwest_middleware::ClientWithMiddleware;
 use tracing::debug;
 
-use uv_cache_key::{RepositoryUrl, cache_digest};
+use uv_cache_key::{GitUpstreamUrl, cache_digest};
 use uv_fs::{LockedFile, LockedFileError, LockedFileMode};
 use uv_git_types::{GitHubRepository, GitOid, GitReference, GitUrl};
 use uv_static::EnvVars;
@@ -36,19 +35,74 @@ pub enum GitResolverError {
     ReqwestMiddleware(#[from] reqwest_middleware::Error),
 }
 
+impl GitResolverError {
+    /// Return whether this is an expected user-facing failure.
+    pub fn is_user_failure(&self) -> bool {
+        match self {
+            Self::Git(error) => {
+                for cause in error.chain() {
+                    if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
+                        return error.status() == Some(reqwest::StatusCode::NOT_FOUND);
+                    }
+                    if cause.is::<std::io::Error>() {
+                        return false;
+                    }
+                }
+                true
+            }
+            Self::Reqwest(error) => error.status() == Some(reqwest::StatusCode::NOT_FOUND),
+            Self::ReqwestMiddleware(error) => {
+                error.status() == Some(reqwest::StatusCode::NOT_FOUND)
+            }
+            Self::Io(_) | Self::LockedFile(_) | Self::Join(_) => false,
+        }
+    }
+}
+
+/// HTTP settings for fetching a Git repository.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GitHttpSettings {
+    pub(crate) disable_ssl: bool,
+    pub(crate) offline: bool,
+}
+
+impl GitHttpSettings {
+    /// Configure whether certificate verification should be disabled.
+    #[must_use]
+    pub fn with_disabled_ssl(mut self, disable_ssl: bool) -> Self {
+        self.disable_ssl = disable_ssl;
+        self
+    }
+
+    /// Configure whether network access should be disabled.
+    #[must_use]
+    pub fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+}
+
 /// A resolver for Git repositories.
-#[derive(Default, Clone)]
-pub struct GitResolver(Arc<DashMap<RepositoryReference, GitOid>>);
+#[derive(Clone)]
+pub struct GitResolver(Arc<HashMap<RepositoryReference, GitOid>>);
+
+impl Default for GitResolver {
+    fn default() -> Self {
+        Self(Arc::new(
+            HashMap::builder().resize_mode(ResizeMode::Blocking).build(),
+        ))
+    }
+}
 
 impl GitResolver {
     /// Inserts a new [`GitOid`] for the given [`RepositoryReference`].
     pub fn insert(&self, reference: RepositoryReference, sha: GitOid) {
-        self.0.insert(reference, sha);
+        self.0.pin().insert(reference, sha);
     }
 
     /// Returns the [`GitOid`] for the given [`RepositoryReference`], if it exists.
-    fn get(&self, reference: &RepositoryReference) -> Option<Ref<'_, RepositoryReference, GitOid>> {
-        self.0.get(reference)
+    fn get(&self, reference: &RepositoryReference) -> Option<GitOid> {
+        self.0.pin().get(reference).copied()
     }
 
     /// Return the [`GitOid`] for the given [`GitUrl`], if it is already known.
@@ -61,7 +115,7 @@ impl GitResolver {
         // If we know the precise commit already, return it.
         let reference = RepositoryReference::from(url);
         if let Some(precise) = self.get(&reference) {
-            return Some(*precise);
+            return Some(precise);
         }
 
         None
@@ -86,7 +140,8 @@ impl GitResolver {
         }
 
         // If the URL is a GitHub URL, attempt to resolve it via the GitHub API.
-        let Some(GitHubRepository { owner, repo }) = GitHubRepository::parse(url.repository())
+        let Some(GitHubRepository { owner, repo }) =
+            GitHubRepository::parse(url.repository().as_url())
         else {
             return Ok(None);
         };
@@ -98,11 +153,14 @@ impl GitResolver {
         }
 
         // Determine the Git reference.
-        let rev = url.reference().as_rev();
+        let reference = url
+            .reference()
+            .as_url_rev()
+            .unwrap_or_else(|| "HEAD".into());
 
         let github_api_base_url = std::env::var(EnvVars::UV_GITHUB_FAST_PATH_URL)
             .unwrap_or("https://api.github.com/repos".to_owned());
-        let github_api_url = format!("{github_api_base_url}/{owner}/{repo}/commits/{rev}");
+        let github_api_url = format!("{github_api_base_url}/{owner}/{repo}/commits/{reference}");
 
         debug!("Querying GitHub for commit at: {github_api_url}");
         let mut request = client.get(&github_api_url);
@@ -134,10 +192,14 @@ impl GitResolver {
         let precise = response.text().await?;
         let precise =
             GitOid::from_str(&precise).map_err(|err| GitResolverError::Git(err.into()))?;
+        let url = url
+            .clone()
+            .with_precise(precise)
+            .map_err(|error| GitResolverError::Git(error.into()))?;
 
         // Insert the resolved URL into the in-memory cache. This ensures that subsequent fetches
         // resolve to the same precise commit.
-        self.insert(RepositoryReference::from(url), precise);
+        self.insert(RepositoryReference::from(&url), precise);
 
         Ok(Some(precise))
     }
@@ -146,8 +208,7 @@ impl GitResolver {
     pub async fn fetch(
         &self,
         url: &GitUrl,
-        disable_ssl: bool,
-        offline: bool,
+        http_settings: GitHttpSettings,
         cache: PathBuf,
         reporter: Option<Arc<dyn Reporter>>,
     ) -> Result<Fetch, GitResolverError> {
@@ -159,7 +220,11 @@ impl GitResolver {
         // single process are consistent.
         let url = {
             if let Some(precise) = self.get(&reference) {
-                Cow::Owned(url.clone().with_precise(*precise))
+                Cow::Owned(
+                    url.clone()
+                        .with_precise(precise)
+                        .map_err(|error| GitResolverError::Git(error.into()))?,
+                )
             } else {
                 Cow::Borrowed(url)
             }
@@ -168,7 +233,7 @@ impl GitResolver {
         // Avoid races between different processes, too.
         let lock_dir = cache.join("locks");
         fs::create_dir_all(&lock_dir).await?;
-        let repository_url = RepositoryUrl::new(url.repository());
+        let repository_url = url.repository().clone();
         let _lock = LockedFile::acquire(
             lock_dir.join(cache_digest(&repository_url)),
             LockedFileMode::Exclusive,
@@ -177,15 +242,9 @@ impl GitResolver {
         .await?;
 
         // Fetch the Git repository.
+        let source = GitSource::new(url.as_ref().clone(), cache, http_settings);
         let source = if let Some(reporter) = reporter {
-            GitSource::new(url.as_ref().clone(), cache, offline).with_reporter(reporter)
-        } else {
-            GitSource::new(url.as_ref().clone(), cache, offline)
-        };
-
-        // If necessary, disable SSL.
-        let source = if disable_ssl {
-            source.dangerous()
+            source.with_reporter(reporter)
         } else {
             source
         };
@@ -212,13 +271,11 @@ impl GitResolver {
     /// layer. For example: removing `#subdirectory=pkg_dir`-like fragments, and removing `git+`
     /// prefix kinds.
     ///
-    /// This method will only return precise URLs for URLs that have already been resolved via
-    /// [`resolve_precise`], and will return `None` for URLs that have not been resolved _or_
-    /// already have a precise reference.
+    /// Returns a URL if its commit is already known or has been resolved by this resolver.
+    /// Returns `None` for unresolved named or ambiguous references.
     pub fn precise(&self, url: GitUrl) -> Option<GitUrl> {
-        let reference = RepositoryReference::from(&url);
-        let precise = self.get(&reference)?;
-        Some(url.with_precise(*precise))
+        let precise = self.get_precise(&url)?;
+        url.with_precise(precise).ok()
     }
 
     /// Returns `true` if the two Git URLs refer to the same precise commit.
@@ -240,11 +297,11 @@ impl GitResolver {
         }
 
         // Otherwise, the URLs must resolve to the same precise commit.
-        let Some(a_precise) = a.precise().or_else(|| self.get(&a_ref).map(|sha| *sha)) else {
+        let Some(a_precise) = a.precise().or_else(|| self.get(&a_ref)) else {
             return false;
         };
 
-        let Some(b_precise) = b.precise().or_else(|| self.get(&b_ref).map(|sha| *sha)) else {
+        let Some(b_precise) = b.precise().or_else(|| self.get(&b_ref)) else {
             return false;
         };
 
@@ -263,8 +320,8 @@ pub struct ResolvedRepositoryReference {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RepositoryReference {
-    /// The URL of the Git repository, with any query parameters and fragments removed.
-    pub url: RepositoryUrl,
+    /// The normalized Git repository URL used as the repository's identity.
+    pub url: GitUpstreamUrl,
     /// The reference to the commit to use, which could be a branch, tag, or revision.
     pub reference: GitReference,
 }
@@ -272,7 +329,7 @@ pub struct RepositoryReference {
 impl From<&GitUrl> for RepositoryReference {
     fn from(git: &GitUrl) -> Self {
         Self {
-            url: RepositoryUrl::new(git.repository()),
+            url: git.repository().clone(),
             reference: git.reference().clone(),
         }
     }

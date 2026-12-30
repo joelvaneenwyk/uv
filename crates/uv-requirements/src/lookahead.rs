@@ -1,15 +1,15 @@
-use std::{collections::VecDeque, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, sync::Arc};
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use rustc_hash::FxHashSet;
 use tracing::trace;
 
-use uv_configuration::{Constraints, Overrides};
+use uv_configuration::{Constraints, DependencyModifierScope, DependencyModifiers};
 use uv_distribution::{DistributionDatabase, Reporter};
 use uv_distribution_types::{Dist, Identifier, Requirement, RequirementSource};
 use uv_resolver::{InMemoryIndex, MetadataResponse, ResolverEnvironment};
-use uv_types::{BuildContext, HashStrategy, RequestedRequirements};
+use uv_types::{BuildContext, HashStrategy, HashVerification, RequestedRequirements};
 
 use crate::{Error, required_dist};
 
@@ -34,8 +34,8 @@ pub struct LookaheadResolver<'a, Context: BuildContext> {
     requirements: &'a [Requirement],
     /// The constraints for the project.
     constraints: &'a Constraints,
-    /// The overrides for the project.
-    overrides: &'a Overrides,
+    /// The dependency modifiers for the project.
+    modifiers: &'a DependencyModifiers,
     /// The required hashes for the project.
     hasher: &'a HashStrategy,
     /// The in-memory index for resolving dependencies.
@@ -49,7 +49,7 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
     pub fn new(
         requirements: &'a [Requirement],
         constraints: &'a Constraints,
-        overrides: &'a Overrides,
+        modifiers: &'a DependencyModifiers,
         hasher: &'a HashStrategy,
         index: &'a InMemoryIndex,
         database: DistributionDatabase<'a, Context>,
@@ -57,7 +57,7 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
         Self {
             requirements,
             constraints,
-            overrides,
+            modifiers,
             hasher,
             index,
             database,
@@ -78,42 +78,84 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
     /// When the environment is not given, this treats all marker expressions
     /// that reference the environment as true. In other words, it does
     /// environment independent expression evaluation. (Which in turn devolves
-    /// to "only evaluate marker expressions that reference an extra name.")
+    /// to "only evaluate marker expressions that reference an extra name or a wheel variant.")
     pub async fn resolve(
         self,
         env: &ResolverEnvironment,
-    ) -> Result<Vec<RequestedRequirements>, Error> {
+    ) -> Result<(Vec<RequestedRequirements>, HashStrategy), Error> {
         let mut results = Vec::new();
         let mut futures = FuturesUnordered::new();
         let mut seen = FxHashSet::default();
+        let mut hasher = self.hasher.clone();
 
         // Queue up the initial requirements.
         let mut queue: VecDeque<_> = self
             .constraints
-            .apply(self.overrides.apply(self.requirements))
-            .filter(|requirement| requirement.evaluate_markers(env.marker_environment(), &[]))
-            .map(|requirement| (*requirement).clone())
+            .apply(
+                self.modifiers
+                    .apply(DependencyModifierScope::Global, self.requirements),
+            )
+            .filter(|requirement| {
+                !matches!(requirement.source, RequirementSource::Registry { .. })
+                    && requirement.evaluate_markers(env.marker_environment(), &[])
+            })
+            .map(Cow::into_owned)
             .collect();
 
         while !queue.is_empty() || !futures.is_empty() {
             while let Some(requirement) = queue.pop_front() {
-                if !matches!(requirement.source, RequirementSource::Registry { .. }) {
-                    if seen.insert(requirement.clone()) {
-                        futures.push(self.lookahead(requirement));
-                    }
+                if seen.insert(requirement.clone()) {
+                    futures.push(self.lookahead(requirement, hasher.clone()));
                 }
             }
 
             while let Some(result) = futures.next().await {
                 if let Some(lookahead) = result? {
-                    for requirement in self
-                        .constraints
-                        .apply(self.overrides.apply(lookahead.requirements()))
-                    {
-                        if requirement
-                            .evaluate_markers(env.marker_environment(), lookahead.extras())
+                    // User-provided metadata can authorize dependencies even under required hashes.
+                    // An override may only match after the source's version has been discovered.
+                    // Read its hashes directly; the lookahead requirements may come from the archive.
+                    let trusted_requirements =
+                        if matches!(hasher.verification(), HashVerification::Required(_)) {
+                            self.database
+                                .dependency_metadata(lookahead.package(), Some(lookahead.version()))
+                                .map(|metadata| {
+                                    Box::into_iter(metadata.requires_dist)
+                                        .map(Requirement::from)
+                                        .collect::<Vec<_>>()
+                                })
+                        } else {
+                            None
+                        };
+                    let requirements = trusted_requirements
+                        .as_deref()
+                        .unwrap_or_else(|| lookahead.requirements())
+                        .iter()
+                        .filter(|requirement| {
+                            !self.modifiers.is_excluded_for(
+                                lookahead.package(),
+                                lookahead.version(),
+                                &requirement.name,
+                            )
+                        });
+                    hasher = if trusted_requirements.is_some() {
+                        hasher.augment_with_requirements(requirements)?
+                    } else {
+                        hasher.augment_with_metadata_requirements(requirements)?
+                    };
+                    let dependencies = self.modifiers.apply(
+                        DependencyModifierScope::Package(lookahead.package(), lookahead.version()),
+                        lookahead.requirements(),
+                    );
+                    for requirement in self.constraints.apply_for_extras(
+                        dependencies,
+                        lookahead.extras(),
+                        env.marker_environment(),
+                    ) {
+                        if !matches!(requirement.source, RequirementSource::Registry { .. })
+                            && requirement
+                                .evaluate_markers(env.marker_environment(), lookahead.extras())
                         {
-                            queue.push_back((*requirement).clone());
+                            queue.push_back(requirement.into_owned());
                         }
                     }
                     results.push(lookahead);
@@ -121,13 +163,14 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
             }
         }
 
-        Ok(results)
+        Ok((results, hasher))
     }
 
     /// Infer the package name for a given "unnamed" requirement.
     async fn lookahead(
         &self,
         requirement: Requirement,
+        hasher: HashStrategy,
     ) -> Result<Option<RequestedRequirements>, Error> {
         trace!("Performing lookahead for {requirement}");
 
@@ -144,14 +187,21 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
             false
         };
 
+        self.database.record_metadata(&dist);
+
         // Fetch the metadata for the distribution.
         let metadata = {
             let id = dist.distribution_id();
-            if self.index.distributions().register(id.clone()) {
+            if let Some(response) = self.index.distributions().register_or_wait(&id).await {
+                let MetadataResponse::Found(archive) = &*response else {
+                    panic!("Failed to find metadata for: {requirement}");
+                };
+                archive.metadata.clone()
+            } else {
                 // Run the PEP 517 build process to extract metadata from the source distribution.
                 let archive = self
                     .database
-                    .get_or_build_wheel_metadata(&dist, self.hasher.get(&dist))
+                    .get_or_build_wheel_metadata(&dist, hasher.hash_options_for_metadata(&dist))
                     .await
                     .map_err(|err| Error::from_dist(dist, err))?;
 
@@ -163,21 +213,12 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
                     .done(id, Arc::new(MetadataResponse::Found(archive)));
 
                 metadata
-            } else {
-                let response = self
-                    .index
-                    .distributions()
-                    .wait(&id)
-                    .await
-                    .expect("missing value for registered task");
-                let MetadataResponse::Found(archive) = &*response else {
-                    panic!("Failed to find metadata for: {requirement}");
-                };
-                archive.metadata.clone()
             }
         };
 
         // Respect recursive extras by propagating the source extras to the dependencies.
+        let package = metadata.name.clone();
+        let version = metadata.version.clone();
         let requires_dist = Box::into_iter(metadata.requires_dist)
             .chain(
                 metadata
@@ -206,6 +247,8 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
 
         // Return the requirements from the metadata.
         Ok(Some(RequestedRequirements::new(
+            package,
+            version,
             requirement.extras,
             requires_dist,
             direct,

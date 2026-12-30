@@ -11,16 +11,17 @@ use tracing::{debug, warn};
 use uv_cache::Cache;
 use uv_dirs::user_executable_directory;
 use uv_fs::{LockedFile, LockedFileError, LockedFileMode, Simplified};
-use uv_install_wheel::read_record_file;
+use uv_install_wheel::read_record;
 use uv_installer::SitePackages;
-use uv_normalize::{InvalidNameError, PackageName};
+use uv_normalize::PackageName;
 use uv_pep440::Version;
-use uv_python::{BrokenLink, Interpreter, PythonEnvironment};
+use uv_python_interpreter::{BrokenLink, Interpreter, PythonEnvironment};
 use uv_state::{StateBucket, StateStore};
 use uv_static::EnvVars;
-use uv_virtualenv::remove_virtualenv;
+use uv_virtualenv::UpgradePolicy;
+use uv_warnings::warn_user;
 
-pub use receipt::ToolReceipt;
+pub(crate) use receipt::ToolReceipt;
 pub use tool::{Tool, ToolEntrypoint};
 
 mod receipt;
@@ -34,7 +35,7 @@ pub struct ToolEnvironment {
 }
 
 impl ToolEnvironment {
-    pub fn new(environment: PythonEnvironment, name: PackageName) -> Self {
+    fn new(environment: PythonEnvironment, name: PackageName) -> Self {
         Self { environment, name }
     }
 
@@ -67,9 +68,9 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error(transparent)]
     LockedFile(#[from] LockedFileError),
-    #[error("Failed to update `uv-receipt.toml` at {0}")]
+    #[error("Failed to update `uv-receipt.toml` at `{0}`")]
     ReceiptWrite(PathBuf, #[source] Box<toml_edit::ser::Error>),
-    #[error("Failed to read `uv-receipt.toml` at {0}")]
+    #[error("Failed to read `uv-receipt.toml` at `{0}`")]
     ReceiptRead(PathBuf, #[source] Box<toml::de::Error>),
     #[error(transparent)]
     VirtualEnvError(#[from] uv_virtualenv::Error),
@@ -78,10 +79,8 @@ pub enum Error {
     #[error("Failed to find a directory to install executables into")]
     NoExecutableDirectory,
     #[error(transparent)]
-    ToolName(#[from] InvalidNameError),
-    #[error(transparent)]
-    EnvironmentError(#[from] uv_python::Error),
-    #[error("Failed to find a receipt for tool `{0}` at {1}")]
+    EnvironmentError(#[from] uv_python_interpreter::PythonEnvironmentError),
+    #[error("Failed to find a receipt for tool `{0}` at `{1}`")]
     MissingToolReceipt(String, PathBuf),
     #[error("Failed to read tool environment packages at `{0}`: {1}")]
     EnvironmentRead(PathBuf, String),
@@ -102,7 +101,6 @@ impl Error {
             | Self::VirtualEnvError(_)
             | Self::EntrypointRead(_)
             | Self::NoExecutableDirectory
-            | Self::ToolName(_)
             | Self::EnvironmentError(_)
             | Self::MissingToolReceipt(_, _)
             | Self::EnvironmentRead(_, _)
@@ -149,6 +147,8 @@ impl InstalledTools {
 
     /// Return the metadata for all installed tools.
     ///
+    /// Directories with invalid package names are skipped with a warning.
+    ///
     /// If a tool is present, but is missing a receipt or the receipt is invalid, the tool will be
     /// included with an error.
     ///
@@ -163,7 +163,13 @@ impl InstalledTools {
             else {
                 continue;
             };
-            let name = PackageName::from_str(name)?;
+            let Ok(name) = PackageName::from_str(name) else {
+                warn_user!(
+                    "Ignoring tool directory `{}` with an invalid package name; move it outside the tool directory, or remove it if no longer needed",
+                    directory.user_display()
+                );
+                continue;
+            };
             let path = directory.join("uv-receipt.toml");
             let contents = match fs_err::read_to_string(&path) {
                 Ok(contents) => contents,
@@ -220,7 +226,7 @@ impl InstalledTools {
         let path = self.tool_dir(name).join("uv-receipt.toml");
 
         debug!(
-            "Adding metadata entry for tool `{name}` at {}",
+            "Adding metadata entry for tool `{name}` at `{}`",
             path.user_display()
         );
 
@@ -228,8 +234,9 @@ impl InstalledTools {
             .to_toml()
             .map_err(|err| Error::ReceiptWrite(path.clone(), Box::new(err)))?;
 
-        // Save the modified `uv-receipt.toml`.
-        fs_err::write(&path, doc)?;
+        // A wheel can install `uv-receipt.toml` as a hardlink to the cache via its data directory.
+        // Replace the file atomically to avoid modifying the cached contents.
+        uv_fs::write_atomic_sync(&path, doc)?;
 
         Ok(())
     }
@@ -247,11 +254,11 @@ impl InstalledTools {
         let environment_path = self.tool_dir(name);
 
         debug!(
-            "Deleting environment for tool `{name}` at {}",
+            "Deleting environment for tool `{name}` at `{}`",
             environment_path.user_display()
         );
 
-        remove_virtualenv(environment_path.as_path())?;
+        uv_fs::remove_virtualenv(environment_path.as_path()).map_err(uv_virtualenv::Error::from)?;
 
         Ok(())
     }
@@ -277,10 +284,10 @@ impl InstalledTools {
                 );
                 Ok(Some(ToolEnvironment::new(venv, name.clone())))
             }
-            Err(uv_python::Error::MissingEnvironment(_)) => Ok(None),
-            Err(uv_python::Error::Query(uv_python::InterpreterError::NotFound(
-                interpreter_path,
-            ))) => {
+            Err(uv_python_interpreter::PythonEnvironmentError::MissingEnvironment(_)) => Ok(None),
+            Err(uv_python_interpreter::PythonEnvironmentError::Query(
+                uv_python_interpreter::InterpreterError::NotFound(interpreter_path),
+            )) => {
                 warn!(
                     "Ignoring existing virtual environment with missing Python interpreter: {}",
                     interpreter_path.user_display()
@@ -288,15 +295,17 @@ impl InstalledTools {
 
                 Ok(None)
             }
-            Err(uv_python::Error::Query(uv_python::InterpreterError::BrokenLink(BrokenLink {
-                path,
-                unix,
-                venv: _,
-            }))) => {
+            Err(uv_python_interpreter::PythonEnvironmentError::Query(
+                uv_python_interpreter::InterpreterError::BrokenLink(BrokenLink {
+                    path,
+                    unix,
+                    venv: _,
+                }),
+            )) => {
                 if unix {
                     let target_path = fs_err::read_link(&path)?;
                     warn!(
-                        "Ignoring existing virtual environment linked to non-existent Python interpreter: {} -> {}",
+                        "Ignoring existing virtual environment linked to non-existent Python interpreter: `{}` -> `{}`",
                         path.user_display().cyan(),
                         target_path.user_display().cyan(),
                     );
@@ -324,15 +333,15 @@ impl InstalledTools {
         let environment_path = self.tool_dir(name);
 
         // Remove any existing environment.
-        match remove_virtualenv(&environment_path) {
+        match uv_fs::remove_virtualenv(&environment_path) {
             Ok(()) => {
                 debug!(
                     "Removed existing environment for tool `{name}`: {}",
                     environment_path.user_display()
                 );
             }
-            Err(uv_virtualenv::Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => (),
-            Err(err) => return Err(err.into()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => return Err(uv_virtualenv::Error::from(err).into()),
         }
 
         debug!(
@@ -348,18 +357,11 @@ impl InstalledTools {
             false,
             uv_virtualenv::OnExisting::Remove(uv_virtualenv::RemovalReason::ManagedEnvironment),
             false,
-            false,
-            false,
+            uv_virtualenv::Seed::Disabled,
+            UpgradePolicy::Fixed,
         )?;
 
         Ok(venv)
-    }
-
-    /// Create a temporary tools directory.
-    pub fn temp() -> Result<Self, Error> {
-        Ok(Self::from_path(
-            StateStore::temp()?.bucket(StateBucket::Tools),
-        ))
     }
 
     /// Initialize the tools directory.
@@ -388,36 +390,6 @@ impl InstalledTools {
     /// Return the path of the tools directory.
     pub fn root(&self) -> &Path {
         &self.root
-    }
-}
-
-/// A uv-managed tool installed on the current system..
-#[derive(Debug, Clone)]
-pub struct InstalledTool {
-    /// The path to the top-level directory of the tools.
-    path: PathBuf,
-}
-
-impl InstalledTool {
-    pub fn new(path: PathBuf) -> Result<Self, Error> {
-        Ok(Self { path })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl std::fmt::Display for InstalledTool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            self.path
-                .file_name()
-                .unwrap_or(self.path.as_os_str())
-                .to_string_lossy()
-        )
     }
 }
 
@@ -459,7 +431,7 @@ pub fn entrypoint_paths(
     );
 
     // Read the RECORD file.
-    let record = read_record_file(&mut File::open(dist_info_path.join("RECORD"))?)?;
+    let record = read_record(File::open(dist_info_path.join("RECORD"))?)?;
 
     // The RECORD file uses relative paths, so we're looking for the relative path to be a prefix.
     let layout = site_packages.interpreter().layout();

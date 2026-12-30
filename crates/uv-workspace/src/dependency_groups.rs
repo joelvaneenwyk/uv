@@ -13,6 +13,9 @@ use uv_pypi_types::{DependencyGroupSpecifier, VerbatimParsedUrl};
 
 use crate::pyproject::{DependencyGroupSettings, PyProjectToml, ToolUvDependencyGroups};
 
+/// Bound the stack used by recursive `include-group` expansion.
+const MAX_GROUP_INCLUDE_DEPTH: usize = 32;
+
 /// PEP 735 dependency groups, with any `include-group` entries resolved.
 #[derive(Debug, Default, Clone)]
 pub struct FlatDependencyGroups(BTreeMap<GroupName, FlatDependencyGroup>);
@@ -124,6 +127,12 @@ impl FlatDependencyGroups {
                 return Ok(());
             }
 
+            if parents.len() > MAX_GROUP_INCLUDE_DEPTH {
+                return Err(DependencyGroupErrorInner::GroupIncludeDepthExceeded(
+                    name.clone(),
+                ));
+            }
+
             parents.push(name);
             let mut requirements = Vec::with_capacity(specifiers.len());
             let mut requires_python_intersection = VersionSpecifiers::empty();
@@ -180,8 +189,8 @@ impl FlatDependencyGroups {
                 // should already have its markers applied to these.
                 for requirement in &mut requirements {
                     let extra_markers =
-                        RequiresPython::from_specifiers(requires_python).to_marker_tree();
-                    requirement.marker.and(extra_markers);
+                        RequiresPython::from_specifiers(requires_python.clone()).to_marker_tree();
+                    requirement.marker = requirement.marker.and(extra_markers);
                 }
             }
 
@@ -224,12 +233,12 @@ impl FlatDependencyGroups {
     }
 
     /// Return the entry for a given group, if any.
-    pub fn entry(&mut self, group: GroupName) -> Entry<'_, GroupName, FlatDependencyGroup> {
+    fn entry(&mut self, group: GroupName) -> Entry<'_, GroupName, FlatDependencyGroup> {
         self.0.entry(group)
     }
 
     /// Consume the [`FlatDependencyGroups`] and return the inner map.
-    pub fn into_inner(self) -> BTreeMap<GroupName, FlatDependencyGroup> {
+    pub(crate) fn into_inner(self) -> BTreeMap<GroupName, FlatDependencyGroup> {
         self.0
     }
 }
@@ -267,7 +276,7 @@ pub struct DependencyGroupError {
 }
 
 #[derive(Debug, Error)]
-pub enum DependencyGroupErrorInner {
+enum DependencyGroupErrorInner {
     #[error("Failed to parse entry in group `{0}`: `{1}`")]
     GroupParseError(
         GroupName,
@@ -282,6 +291,10 @@ pub enum DependencyGroupErrorInner {
     DevGroupInclude(GroupName),
     #[error("Detected a cycle in `dependency-groups`: {0}")]
     DependencyGroupCycle(Cycle),
+    #[error(
+        "Exceeded the maximum recursion depth of {MAX_GROUP_INCLUDE_DEPTH} while including group `{0}`"
+    )]
+    GroupIncludeDepthExceeded(GroupName),
     #[error("Group `{0}` contains an unknown dependency object specifier: {1:?}")]
     DependencyObjectSpecifierNotSupported(GroupName, BTreeMap<String, String>),
     #[error("Failed to find group `{0}` specified in `[tool.uv.dependency-groups]`")]
@@ -295,7 +308,7 @@ pub enum DependencyGroupErrorInner {
 impl DependencyGroupErrorInner {
     /// Enrich a [`DependencyGroupError`] with the `tool.uv.dev-dependencies` metadata, if applicable.
     #[must_use]
-    pub fn with_dev_dependencies(
+    fn with_dev_dependencies(
         self,
         dev_dependencies: Option<&Vec<uv_pep508::Requirement<VerbatimParsedUrl>>>,
     ) -> Self {
@@ -317,7 +330,7 @@ impl DependencyGroupErrorInner {
 
 /// A cycle in the `dependency-groups` table.
 #[derive(Debug)]
-pub struct Cycle(Vec<GroupName>);
+struct Cycle(Vec<GroupName>);
 
 /// Display a cycle, e.g., `a -> b -> c -> a`.
 impl std::fmt::Display for Cycle {

@@ -36,20 +36,18 @@
 //! OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //! ```
 
-use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
 use either::Either;
-use url::Url;
 
 use uv_distribution_types::IndexUrl;
 use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_platform_tags::Os;
-use uv_static::EnvVars;
+use uv_redacted::SafeUrl;
 
-use crate::{Accelerator, AcceleratorError, AmdGpuArchitecture};
+use crate::accelerator::{Accelerator, AcceleratorError, AmdGpuArchitecture};
 
 /// The strategy to use when determining the appropriate PyTorch index.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -61,6 +59,8 @@ pub enum TorchMode {
     Auto,
     /// Use the CPU-only PyTorch index.
     Cpu,
+    /// Use the PyTorch index for CUDA 13.2.
+    Cu132,
     /// Use the PyTorch index for CUDA 13.0.
     Cu130,
     /// Use the PyTorch index for CUDA 12.9.
@@ -113,6 +113,10 @@ pub enum TorchMode {
     Cu90,
     /// Use the PyTorch index for CUDA 8.0.
     Cu80,
+    /// Use the PyTorch index for ROCm 7.2.
+    #[serde(rename = "rocm7.2")]
+    #[cfg_attr(feature = "clap", clap(name = "rocm7.2"))]
+    Rocm72,
     /// Use the PyTorch index for ROCm 7.1.
     #[serde(rename = "rocm7.1")]
     #[cfg_attr(feature = "clap", clap(name = "rocm7.1"))]
@@ -193,71 +197,57 @@ pub enum TorchMode {
     Xpu,
 }
 
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
-pub enum TorchSource {
-    /// Download PyTorch builds from the official PyTorch index.
-    #[default]
-    PyTorch,
-    /// Download PyTorch builds from the pyx index.
-    Pyx,
-}
-
 /// The strategy to use when determining the appropriate PyTorch index.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum TorchStrategy {
     /// Select the appropriate PyTorch index based on the operating system and CUDA driver version (e.g., `550.144.03`).
-    Cuda {
-        os: Os,
-        driver_version: Version,
-        source: TorchSource,
-    },
+    Cuda { os: Os, driver_version: Version },
     /// Select the appropriate PyTorch index based on the operating system and AMD GPU architecture (e.g., `gfx1100`).
     Amd {
         os: Os,
         gpu_architecture: AmdGpuArchitecture,
-        source: TorchSource,
     },
     /// Select the appropriate PyTorch index based on the operating system and Intel GPU presence.
-    Xpu { os: Os, source: TorchSource },
+    Xpu { os: Os },
     /// Use the specified PyTorch index.
-    Backend {
-        backend: TorchBackend,
-        source: TorchSource,
-    },
+    Backend { backend: TorchBackend },
 }
 
 impl TorchStrategy {
     /// Determine the [`TorchStrategy`] from the given [`TorchMode`], [`Os`], and [`Accelerator`].
+    ///
+    /// The `cuda_driver_version` and `amd_gpu_architecture` overrides, if provided, take
+    /// precedence over system detection and correspond to the `UV_CUDA_DRIVER_VERSION` and
+    /// `UV_AMD_GPU_ARCHITECTURE` environment variables respectively.
     pub fn from_mode(
         mode: TorchMode,
-        source: TorchSource,
         os: &Os,
+        cuda_driver_version: Option<Version>,
+        amd_gpu_architecture: Option<AmdGpuArchitecture>,
     ) -> Result<Self, AcceleratorError> {
         let backend = match mode {
-            TorchMode::Auto => match Accelerator::detect()? {
-                Some(Accelerator::Cuda { driver_version }) => {
-                    return Ok(Self::Cuda {
-                        os: os.clone(),
-                        driver_version: driver_version.clone(),
-                        source,
-                    });
+            TorchMode::Auto => {
+                match Accelerator::detect(cuda_driver_version, amd_gpu_architecture)? {
+                    Some(Accelerator::Cuda { driver_version }) => {
+                        return Ok(Self::Cuda {
+                            os: os.clone(),
+                            driver_version: driver_version.clone(),
+                        });
+                    }
+                    Some(Accelerator::Amd { gpu_architecture }) => {
+                        return Ok(Self::Amd {
+                            os: os.clone(),
+                            gpu_architecture,
+                        });
+                    }
+                    Some(Accelerator::Xpu) => {
+                        return Ok(Self::Xpu { os: os.clone() });
+                    }
+                    None => TorchBackend::Cpu,
                 }
-                Some(Accelerator::Amd { gpu_architecture }) => {
-                    return Ok(Self::Amd {
-                        os: os.clone(),
-                        gpu_architecture,
-                        source,
-                    });
-                }
-                Some(Accelerator::Xpu) => {
-                    return Ok(Self::Xpu {
-                        os: os.clone(),
-                        source,
-                    });
-                }
-                None => TorchBackend::Cpu,
-            },
+            }
             TorchMode::Cpu => TorchBackend::Cpu,
+            TorchMode::Cu132 => TorchBackend::Cu132,
             TorchMode::Cu130 => TorchBackend::Cu130,
             TorchMode::Cu129 => TorchBackend::Cu129,
             TorchMode::Cu128 => TorchBackend::Cu128,
@@ -284,6 +274,7 @@ impl TorchStrategy {
             TorchMode::Cu91 => TorchBackend::Cu91,
             TorchMode::Cu90 => TorchBackend::Cu90,
             TorchMode::Cu80 => TorchBackend::Cu80,
+            TorchMode::Rocm72 => TorchBackend::Rocm72,
             TorchMode::Rocm71 => TorchBackend::Rocm71,
             TorchMode::Rocm70 => TorchBackend::Rocm70,
             TorchMode::Rocm64 => TorchBackend::Rocm64,
@@ -305,82 +296,36 @@ impl TorchStrategy {
             TorchMode::Rocm401 => TorchBackend::Rocm401,
             TorchMode::Xpu => TorchBackend::Xpu,
         };
-        Ok(Self::Backend { backend, source })
+        Ok(Self::Backend { backend })
     }
 
     /// Returns `true` if the [`TorchStrategy`] applies to the given [`PackageName`].
     pub fn applies_to(&self, package_name: &PackageName) -> bool {
-        let source = match self {
-            Self::Cuda { source, .. } => *source,
-            Self::Amd { source, .. } => *source,
-            Self::Xpu { source, .. } => *source,
-            Self::Backend { source, .. } => *source,
-        };
-        match source {
-            TorchSource::PyTorch => {
-                matches!(
-                    package_name.as_str(),
-                    "fbgemm-gpu"
-                        | "fbgemm-gpu-genai"
-                        | "pytorch-triton"
-                        | "pytorch-triton-rocm"
-                        | "pytorch-triton-xpu"
-                        | "torch"
-                        | "torch-tensorrt"
-                        | "torchao"
-                        | "torcharrow"
-                        | "torchaudio"
-                        | "torchcodec"
-                        | "torchcsprng"
-                        | "torchdata"
-                        | "torchdistx"
-                        | "torchrec"
-                        | "torchserve"
-                        | "torchtext"
-                        | "torchtune"
-                        | "torchvision"
-                        | "triton"
-                        | "xformers"
-                )
-            }
-            TorchSource::Pyx => {
-                matches!(
-                    package_name.as_str(),
-                    "deepspeed"
-                        | "fbgemm-gpu"
-                        | "fbgemm-gpu-genai"
-                        | "flash-attn"
-                        | "flash-attn-3"
-                        | "megablocks"
-                        | "natten"
-                        | "pyg-lib"
-                        | "pytorch-triton"
-                        | "pytorch-triton-rocm"
-                        | "pytorch-triton-xpu"
-                        | "torch"
-                        | "torch-cluster"
-                        | "torch-scatter"
-                        | "torch-sparse"
-                        | "torch-spline-conv"
-                        | "torch-tensorrt"
-                        | "torchao"
-                        | "torcharrow"
-                        | "torchaudio"
-                        | "torchcodec"
-                        | "torchcsprng"
-                        | "torchdata"
-                        | "torchdistx"
-                        | "torchrec"
-                        | "torchserve"
-                        | "torchtext"
-                        | "torchtune"
-                        | "torchvision"
-                        | "triton"
-                        | "vllm"
-                        | "xformers"
-                )
-            }
-        }
+        matches!(
+            package_name.as_str(),
+            "fbgemm-gpu"
+                | "fbgemm-gpu-genai"
+                | "pytorch-triton"
+                | "pytorch-triton-rocm"
+                | "pytorch-triton-xpu"
+                | "torch"
+                | "torch-tensorrt"
+                | "torchao"
+                | "torcharrow"
+                | "torchaudio"
+                | "torchcodec"
+                | "torchcsprng"
+                | "torchdistx"
+                | "torchrec"
+                | "torchserve"
+                | "torchtext"
+                | "torchtune"
+                | "torchvision"
+                | "triton"
+                | "triton-rocm"
+                | "triton-xpu"
+                | "xformers"
+        )
     }
 
     /// Returns `true` if the given [`PackageName`] has a system dependency (e.g., CUDA or ROCm).
@@ -405,7 +350,6 @@ impl TorchStrategy {
                 | "torchaudio"
                 | "torchcodec"
                 | "torchcsprng"
-                | "torchdata"
                 | "torchdistx"
                 | "torchrec"
                 | "torchtext"
@@ -418,11 +362,7 @@ impl TorchStrategy {
     /// Return the appropriate index URLs for the given [`TorchStrategy`].
     pub fn index_urls(&self) -> impl Iterator<Item = &IndexUrl> {
         match self {
-            Self::Cuda {
-                os,
-                driver_version,
-                source,
-            } => {
+            Self::Cuda { os, driver_version } => {
                 // If this is a GPU-enabled package, and CUDA drivers are installed, use PyTorch's CUDA
                 // indexes.
                 //
@@ -434,12 +374,12 @@ impl TorchStrategy {
                                 .iter()
                                 .filter_map(move |(backend, version)| {
                                     if driver_version >= version {
-                                        Some(backend.index_url(*source))
+                                        Some(backend.index_url())
                                     } else {
                                         None
                                     }
                                 })
-                                .chain(std::iter::once(TorchBackend::Cpu.index_url(*source))),
+                                .chain(std::iter::once(TorchBackend::Cpu.index_url())),
                         )))
                     }
                     Os::Windows => Either::Left(Either::Left(Either::Right(
@@ -447,12 +387,12 @@ impl TorchStrategy {
                             .iter()
                             .filter_map(move |(backend, version)| {
                                 if driver_version >= version {
-                                    Some(backend.index_url(*source))
+                                    Some(backend.index_url())
                                 } else {
                                     None
                                 }
                             })
-                            .chain(std::iter::once(TorchBackend::Cpu.index_url(*source))),
+                            .chain(std::iter::once(TorchBackend::Cpu.index_url())),
                     ))),
                     Os::Macos { .. }
                     | Os::FreeBsd { .. }
@@ -463,27 +403,27 @@ impl TorchStrategy {
                     | Os::Haiku { .. }
                     | Os::Android { .. }
                     | Os::Pyodide { .. }
-                    | Os::Ios { .. } => Either::Right(Either::Left(std::iter::once(
-                        TorchBackend::Cpu.index_url(*source),
-                    ))),
+                    | Os::PyEmscripten { .. }
+                    | Os::Ios { .. } => {
+                        Either::Right(Either::Left(std::iter::once(TorchBackend::Cpu.index_url())))
+                    }
                 }
             }
             Self::Amd {
                 os,
                 gpu_architecture,
-                source,
             } => match os {
                 Os::Manylinux { .. } | Os::Musllinux { .. } => Either::Left(Either::Right(
                     LINUX_AMD_GPU_DRIVERS
                         .iter()
                         .filter_map(move |(backend, architecture)| {
                             if gpu_architecture == architecture {
-                                Some(backend.index_url(*source))
+                                Some(backend.index_url())
                             } else {
                                 None
                             }
                         })
-                        .chain(std::iter::once(TorchBackend::Cpu.index_url(*source))),
+                        .chain(std::iter::once(TorchBackend::Cpu.index_url())),
                 )),
                 Os::Windows
                 | Os::Macos { .. }
@@ -495,13 +435,14 @@ impl TorchStrategy {
                 | Os::Haiku { .. }
                 | Os::Android { .. }
                 | Os::Pyodide { .. }
-                | Os::Ios { .. } => Either::Right(Either::Left(std::iter::once(
-                    TorchBackend::Cpu.index_url(*source),
-                ))),
+                | Os::PyEmscripten { .. }
+                | Os::Ios { .. } => {
+                    Either::Right(Either::Left(std::iter::once(TorchBackend::Cpu.index_url())))
+                }
             },
-            Self::Xpu { os, source } => match os {
+            Self::Xpu { os } => match os {
                 Os::Manylinux { .. } | Os::Windows => Either::Right(Either::Right(Either::Left(
-                    std::iter::once(TorchBackend::Xpu.index_url(*source)),
+                    std::iter::once(TorchBackend::Xpu.index_url()),
                 ))),
                 Os::Musllinux { .. }
                 | Os::Macos { .. }
@@ -513,12 +454,13 @@ impl TorchStrategy {
                 | Os::Haiku { .. }
                 | Os::Android { .. }
                 | Os::Pyodide { .. }
-                | Os::Ios { .. } => Either::Right(Either::Left(std::iter::once(
-                    TorchBackend::Cpu.index_url(*source),
-                ))),
+                | Os::PyEmscripten { .. }
+                | Os::Ios { .. } => {
+                    Either::Right(Either::Left(std::iter::once(TorchBackend::Cpu.index_url())))
+                }
             },
-            Self::Backend { backend, source } => Either::Right(Either::Right(Either::Right(
-                std::iter::once(backend.index_url(*source)),
+            Self::Backend { backend } => Either::Right(Either::Right(Either::Right(
+                std::iter::once(backend.index_url()),
             ))),
         }
     }
@@ -528,6 +470,7 @@ impl TorchStrategy {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum TorchBackend {
     Cpu,
+    Cu132,
     Cu130,
     Cu129,
     Cu128,
@@ -554,6 +497,7 @@ pub enum TorchBackend {
     Cu91,
     Cu90,
     Cu80,
+    Rocm72,
     Rocm71,
     Rocm70,
     Rocm64,
@@ -578,216 +522,66 @@ pub enum TorchBackend {
 
 impl TorchBackend {
     /// Return the appropriate index URL for the given [`TorchBackend`].
-    fn index_url(self, source: TorchSource) -> &'static IndexUrl {
+    fn index_url(self) -> &'static IndexUrl {
         match self {
-            Self::Cpu => match source {
-                TorchSource::PyTorch => &PYTORCH_CPU_INDEX_URL,
-                TorchSource::Pyx => &PYX_CPU_INDEX_URL,
-            },
-            Self::Cu130 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU130_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU130_INDEX_URL,
-            },
-            Self::Cu129 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU129_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU129_INDEX_URL,
-            },
-            Self::Cu128 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU128_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU128_INDEX_URL,
-            },
-            Self::Cu126 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU126_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU126_INDEX_URL,
-            },
-            Self::Cu125 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU125_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU125_INDEX_URL,
-            },
-            Self::Cu124 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU124_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU124_INDEX_URL,
-            },
-            Self::Cu123 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU123_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU123_INDEX_URL,
-            },
-            Self::Cu122 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU122_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU122_INDEX_URL,
-            },
-            Self::Cu121 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU121_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU121_INDEX_URL,
-            },
-            Self::Cu120 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU120_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU120_INDEX_URL,
-            },
-            Self::Cu118 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU118_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU118_INDEX_URL,
-            },
-            Self::Cu117 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU117_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU117_INDEX_URL,
-            },
-            Self::Cu116 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU116_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU116_INDEX_URL,
-            },
-            Self::Cu115 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU115_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU115_INDEX_URL,
-            },
-            Self::Cu114 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU114_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU114_INDEX_URL,
-            },
-            Self::Cu113 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU113_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU113_INDEX_URL,
-            },
-            Self::Cu112 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU112_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU112_INDEX_URL,
-            },
-            Self::Cu111 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU111_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU111_INDEX_URL,
-            },
-            Self::Cu110 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU110_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU110_INDEX_URL,
-            },
-            Self::Cu102 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU102_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU102_INDEX_URL,
-            },
-            Self::Cu101 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU101_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU101_INDEX_URL,
-            },
-            Self::Cu100 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU100_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU100_INDEX_URL,
-            },
-            Self::Cu92 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU92_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU92_INDEX_URL,
-            },
-            Self::Cu91 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU91_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU91_INDEX_URL,
-            },
-            Self::Cu90 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU90_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU90_INDEX_URL,
-            },
-            Self::Cu80 => match source {
-                TorchSource::PyTorch => &PYTORCH_CU80_INDEX_URL,
-                TorchSource::Pyx => &PYX_CU80_INDEX_URL,
-            },
-            Self::Rocm71 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM71_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM71_INDEX_URL,
-            },
-            Self::Rocm70 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM70_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM70_INDEX_URL,
-            },
-            Self::Rocm64 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM64_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM64_INDEX_URL,
-            },
-            Self::Rocm63 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM63_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM63_INDEX_URL,
-            },
-            Self::Rocm624 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM624_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM624_INDEX_URL,
-            },
-            Self::Rocm62 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM62_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM62_INDEX_URL,
-            },
-            Self::Rocm61 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM61_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM61_INDEX_URL,
-            },
-            Self::Rocm60 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM60_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM60_INDEX_URL,
-            },
-            Self::Rocm57 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM57_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM57_INDEX_URL,
-            },
-            Self::Rocm56 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM56_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM56_INDEX_URL,
-            },
-            Self::Rocm55 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM55_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM55_INDEX_URL,
-            },
-            Self::Rocm542 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM542_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM542_INDEX_URL,
-            },
-            Self::Rocm54 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM54_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM54_INDEX_URL,
-            },
-            Self::Rocm53 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM53_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM53_INDEX_URL,
-            },
-            Self::Rocm52 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM52_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM52_INDEX_URL,
-            },
-            Self::Rocm511 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM511_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM511_INDEX_URL,
-            },
-            Self::Rocm42 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM42_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM42_INDEX_URL,
-            },
-            Self::Rocm41 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM41_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM41_INDEX_URL,
-            },
-            Self::Rocm401 => match source {
-                TorchSource::PyTorch => &PYTORCH_ROCM401_INDEX_URL,
-                TorchSource::Pyx => &PYX_ROCM401_INDEX_URL,
-            },
-            Self::Xpu => match source {
-                TorchSource::PyTorch => &PYTORCH_XPU_INDEX_URL,
-                TorchSource::Pyx => &PYX_XPU_INDEX_URL,
-            },
+            Self::Cpu => &PYTORCH_CPU_INDEX_URL,
+            Self::Cu132 => &PYTORCH_CU132_INDEX_URL,
+            Self::Cu130 => &PYTORCH_CU130_INDEX_URL,
+            Self::Cu129 => &PYTORCH_CU129_INDEX_URL,
+            Self::Cu128 => &PYTORCH_CU128_INDEX_URL,
+            Self::Cu126 => &PYTORCH_CU126_INDEX_URL,
+            Self::Cu125 => &PYTORCH_CU125_INDEX_URL,
+            Self::Cu124 => &PYTORCH_CU124_INDEX_URL,
+            Self::Cu123 => &PYTORCH_CU123_INDEX_URL,
+            Self::Cu122 => &PYTORCH_CU122_INDEX_URL,
+            Self::Cu121 => &PYTORCH_CU121_INDEX_URL,
+            Self::Cu120 => &PYTORCH_CU120_INDEX_URL,
+            Self::Cu118 => &PYTORCH_CU118_INDEX_URL,
+            Self::Cu117 => &PYTORCH_CU117_INDEX_URL,
+            Self::Cu116 => &PYTORCH_CU116_INDEX_URL,
+            Self::Cu115 => &PYTORCH_CU115_INDEX_URL,
+            Self::Cu114 => &PYTORCH_CU114_INDEX_URL,
+            Self::Cu113 => &PYTORCH_CU113_INDEX_URL,
+            Self::Cu112 => &PYTORCH_CU112_INDEX_URL,
+            Self::Cu111 => &PYTORCH_CU111_INDEX_URL,
+            Self::Cu110 => &PYTORCH_CU110_INDEX_URL,
+            Self::Cu102 => &PYTORCH_CU102_INDEX_URL,
+            Self::Cu101 => &PYTORCH_CU101_INDEX_URL,
+            Self::Cu100 => &PYTORCH_CU100_INDEX_URL,
+            Self::Cu92 => &PYTORCH_CU92_INDEX_URL,
+            Self::Cu91 => &PYTORCH_CU91_INDEX_URL,
+            Self::Cu90 => &PYTORCH_CU90_INDEX_URL,
+            Self::Cu80 => &PYTORCH_CU80_INDEX_URL,
+            Self::Rocm72 => &PYTORCH_ROCM72_INDEX_URL,
+            Self::Rocm71 => &PYTORCH_ROCM71_INDEX_URL,
+            Self::Rocm70 => &PYTORCH_ROCM70_INDEX_URL,
+            Self::Rocm64 => &PYTORCH_ROCM64_INDEX_URL,
+            Self::Rocm63 => &PYTORCH_ROCM63_INDEX_URL,
+            Self::Rocm624 => &PYTORCH_ROCM624_INDEX_URL,
+            Self::Rocm62 => &PYTORCH_ROCM62_INDEX_URL,
+            Self::Rocm61 => &PYTORCH_ROCM61_INDEX_URL,
+            Self::Rocm60 => &PYTORCH_ROCM60_INDEX_URL,
+            Self::Rocm57 => &PYTORCH_ROCM57_INDEX_URL,
+            Self::Rocm56 => &PYTORCH_ROCM56_INDEX_URL,
+            Self::Rocm55 => &PYTORCH_ROCM55_INDEX_URL,
+            Self::Rocm542 => &PYTORCH_ROCM542_INDEX_URL,
+            Self::Rocm54 => &PYTORCH_ROCM54_INDEX_URL,
+            Self::Rocm53 => &PYTORCH_ROCM53_INDEX_URL,
+            Self::Rocm52 => &PYTORCH_ROCM52_INDEX_URL,
+            Self::Rocm511 => &PYTORCH_ROCM511_INDEX_URL,
+            Self::Rocm42 => &PYTORCH_ROCM42_INDEX_URL,
+            Self::Rocm41 => &PYTORCH_ROCM41_INDEX_URL,
+            Self::Rocm401 => &PYTORCH_ROCM401_INDEX_URL,
+            Self::Xpu => &PYTORCH_XPU_INDEX_URL,
         }
     }
 
     /// Extract a [`TorchBackend`] from an index URL.
-    pub fn from_index(index: &Url) -> Option<Self> {
+    pub fn from_index(index: &SafeUrl) -> Option<Self> {
         let backend_identifier = if index.host_str() == Some("download.pytorch.org") {
             // E.g., `https://download.pytorch.org/whl/cu124`
             let mut path_segments = index.path_segments()?;
             if path_segments.next() != Some("whl") {
-                return None;
-            }
-            path_segments.next()?
-        // TODO(zanieb): We should consolidate this with `is_known_url` somehow
-        } else if index.host_str() == PYX_API_BASE_URL.strip_prefix("https://") {
-            // E.g., `https://api.pyx.dev/simple/astral-sh/cu124`
-            let mut path_segments = index.path_segments()?;
-            if path_segments.next() != Some("simple") {
-                return None;
-            }
-            if path_segments.next() != Some("astral-sh") {
                 return None;
             }
             path_segments.next()?
@@ -801,6 +595,7 @@ impl TorchBackend {
     pub fn cuda_version(&self) -> Option<Version> {
         match self {
             Self::Cpu => None,
+            Self::Cu132 => Some(Version::new([13, 2])),
             Self::Cu130 => Some(Version::new([13, 0])),
             Self::Cu129 => Some(Version::new([12, 9])),
             Self::Cu128 => Some(Version::new([12, 8])),
@@ -827,6 +622,7 @@ impl TorchBackend {
             Self::Cu91 => Some(Version::new([9, 1])),
             Self::Cu90 => Some(Version::new([9, 0])),
             Self::Cu80 => Some(Version::new([8, 0])),
+            Self::Rocm72 => None,
             Self::Rocm71 => None,
             Self::Rocm70 => None,
             Self::Rocm64 => None,
@@ -854,6 +650,7 @@ impl TorchBackend {
     pub fn rocm_version(&self) -> Option<Version> {
         match self {
             Self::Cpu => None,
+            Self::Cu132 => None,
             Self::Cu130 => None,
             Self::Cu129 => None,
             Self::Cu128 => None,
@@ -880,6 +677,7 @@ impl TorchBackend {
             Self::Cu91 => None,
             Self::Cu90 => None,
             Self::Cu80 => None,
+            Self::Rocm72 => Some(Version::new([7, 2])),
             Self::Rocm71 => Some(Version::new([7, 1])),
             Self::Rocm70 => Some(Version::new([7, 0])),
             Self::Rocm64 => Some(Version::new([6, 4])),
@@ -910,6 +708,7 @@ impl FromStr for TorchBackend {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "cpu" => Ok(Self::Cpu),
+            "cu132" => Ok(Self::Cu132),
             "cu130" => Ok(Self::Cu130),
             "cu129" => Ok(Self::Cu129),
             "cu128" => Ok(Self::Cu128),
@@ -936,6 +735,7 @@ impl FromStr for TorchBackend {
             "cu91" => Ok(Self::Cu91),
             "cu90" => Ok(Self::Cu90),
             "cu80" => Ok(Self::Cu80),
+            "rocm7.2" => Ok(Self::Rocm72),
             "rocm7.1" => Ok(Self::Rocm71),
             "rocm7.0" => Ok(Self::Rocm70),
             "rocm6.4" => Ok(Self::Rocm64),
@@ -964,10 +764,11 @@ impl FromStr for TorchBackend {
 /// Linux CUDA driver versions and the corresponding CUDA versions.
 ///
 /// See: <https://github.com/pmeier/light-the-torch/blob/33397cbe45d07b51ad8ee76b004571a4c236e37f/light_the_torch/_cb.py#L150-L213>
-static LINUX_CUDA_DRIVERS: LazyLock<[(TorchBackend, Version); 26]> = LazyLock::new(|| {
+static LINUX_CUDA_DRIVERS: LazyLock<[(TorchBackend, Version); 27]> = LazyLock::new(|| {
     [
         // Table 2 from
         // https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html
+        (TorchBackend::Cu132, Version::new([580])),
         (TorchBackend::Cu130, Version::new([580])),
         (TorchBackend::Cu129, Version::new([525, 60, 13])),
         (TorchBackend::Cu128, Version::new([525, 60, 13])),
@@ -1004,10 +805,11 @@ static LINUX_CUDA_DRIVERS: LazyLock<[(TorchBackend, Version); 26]> = LazyLock::n
 /// Windows CUDA driver versions and the corresponding CUDA versions.
 ///
 /// See: <https://github.com/pmeier/light-the-torch/blob/33397cbe45d07b51ad8ee76b004571a4c236e37f/light_the_torch/_cb.py#L150-L213>
-static WINDOWS_CUDA_VERSIONS: LazyLock<[(TorchBackend, Version); 26]> = LazyLock::new(|| {
+static WINDOWS_CUDA_VERSIONS: LazyLock<[(TorchBackend, Version); 27]> = LazyLock::new(|| {
     [
         // Table 2 from
         // https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html
+        (TorchBackend::Cu132, Version::new([580])),
         (TorchBackend::Cu130, Version::new([580])),
         (TorchBackend::Cu129, Version::new([528, 33])),
         (TorchBackend::Cu128, Version::new([528, 33])),
@@ -1053,9 +855,24 @@ static WINDOWS_CUDA_VERSIONS: LazyLock<[(TorchBackend, Version); 26]> = LazyLock
 ///
 /// AMD also provides a compatibility matrix: <https://rocm.docs.amd.com/en/latest/compatibility/compatibility-matrix.html>;
 /// however, this list includes a broader array of GPUs than those in the matrix.
-static LINUX_AMD_GPU_DRIVERS: LazyLock<[(TorchBackend, AmdGpuArchitecture); 79]> =
+static LINUX_AMD_GPU_DRIVERS: LazyLock<[(TorchBackend, AmdGpuArchitecture); 93]> =
     LazyLock::new(|| {
         [
+            // ROCm 7.2
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx900),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx906),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx908),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx90a),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx942),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx950),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx1030),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx1100),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx1101),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx1102),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx1150),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx1151),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx1200),
+            (TorchBackend::Rocm72, AmdGpuArchitecture::Gfx1201),
             // ROCm 7.1
             (TorchBackend::Rocm71, AmdGpuArchitecture::Gfx900),
             (TorchBackend::Rocm71, AmdGpuArchitecture::Gfx906),
@@ -1148,6 +965,8 @@ static LINUX_AMD_GPU_DRIVERS: LazyLock<[(TorchBackend, AmdGpuArchitecture); 79]>
 
 static PYTORCH_CPU_INDEX_URL: LazyLock<IndexUrl> =
     LazyLock::new(|| IndexUrl::from_str("https://download.pytorch.org/whl/cpu").unwrap());
+static PYTORCH_CU132_INDEX_URL: LazyLock<IndexUrl> =
+    LazyLock::new(|| IndexUrl::from_str("https://download.pytorch.org/whl/cu132").unwrap());
 static PYTORCH_CU130_INDEX_URL: LazyLock<IndexUrl> =
     LazyLock::new(|| IndexUrl::from_str("https://download.pytorch.org/whl/cu130").unwrap());
 static PYTORCH_CU129_INDEX_URL: LazyLock<IndexUrl> =
@@ -1200,6 +1019,8 @@ static PYTORCH_CU90_INDEX_URL: LazyLock<IndexUrl> =
     LazyLock::new(|| IndexUrl::from_str("https://download.pytorch.org/whl/cu90").unwrap());
 static PYTORCH_CU80_INDEX_URL: LazyLock<IndexUrl> =
     LazyLock::new(|| IndexUrl::from_str("https://download.pytorch.org/whl/cu80").unwrap());
+static PYTORCH_ROCM72_INDEX_URL: LazyLock<IndexUrl> =
+    LazyLock::new(|| IndexUrl::from_str("https://download.pytorch.org/whl/rocm7.2").unwrap());
 static PYTORCH_ROCM71_INDEX_URL: LazyLock<IndexUrl> =
     LazyLock::new(|| IndexUrl::from_str("https://download.pytorch.org/whl/rocm7.1").unwrap());
 static PYTORCH_ROCM70_INDEX_URL: LazyLock<IndexUrl> =
@@ -1240,197 +1061,3 @@ static PYTORCH_ROCM401_INDEX_URL: LazyLock<IndexUrl> =
     LazyLock::new(|| IndexUrl::from_str("https://download.pytorch.org/whl/rocm4.0.1").unwrap());
 static PYTORCH_XPU_INDEX_URL: LazyLock<IndexUrl> =
     LazyLock::new(|| IndexUrl::from_str("https://download.pytorch.org/whl/xpu").unwrap());
-
-static PYX_API_BASE_URL: LazyLock<Cow<'static, str>> = LazyLock::new(|| {
-    std::env::var(EnvVars::PYX_API_URL)
-        .map(Cow::Owned)
-        .unwrap_or(Cow::Borrowed("https://api.pyx.dev"))
-});
-static PYX_CPU_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cpu")).unwrap()
-});
-static PYX_CU130_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu130")).unwrap()
-});
-static PYX_CU129_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu129")).unwrap()
-});
-static PYX_CU128_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu128")).unwrap()
-});
-static PYX_CU126_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu126")).unwrap()
-});
-static PYX_CU125_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu125")).unwrap()
-});
-static PYX_CU124_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu124")).unwrap()
-});
-static PYX_CU123_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu123")).unwrap()
-});
-static PYX_CU122_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu122")).unwrap()
-});
-static PYX_CU121_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu121")).unwrap()
-});
-static PYX_CU120_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu120")).unwrap()
-});
-static PYX_CU118_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu118")).unwrap()
-});
-static PYX_CU117_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu117")).unwrap()
-});
-static PYX_CU116_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu116")).unwrap()
-});
-static PYX_CU115_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu115")).unwrap()
-});
-static PYX_CU114_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu114")).unwrap()
-});
-static PYX_CU113_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu113")).unwrap()
-});
-static PYX_CU112_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu112")).unwrap()
-});
-static PYX_CU111_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu111")).unwrap()
-});
-static PYX_CU110_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu110")).unwrap()
-});
-static PYX_CU102_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu102")).unwrap()
-});
-static PYX_CU101_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu101")).unwrap()
-});
-static PYX_CU100_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu100")).unwrap()
-});
-static PYX_CU92_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu92")).unwrap()
-});
-static PYX_CU91_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu91")).unwrap()
-});
-static PYX_CU90_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu90")).unwrap()
-});
-static PYX_CU80_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/cu80")).unwrap()
-});
-static PYX_ROCM71_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm7.1")).unwrap()
-});
-static PYX_ROCM70_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm7.0")).unwrap()
-});
-static PYX_ROCM64_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm6.4")).unwrap()
-});
-static PYX_ROCM63_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm6.3")).unwrap()
-});
-static PYX_ROCM624_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm6.2.4")).unwrap()
-});
-static PYX_ROCM62_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm6.2")).unwrap()
-});
-static PYX_ROCM61_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm6.1")).unwrap()
-});
-static PYX_ROCM60_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm6.0")).unwrap()
-});
-static PYX_ROCM57_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm5.7")).unwrap()
-});
-static PYX_ROCM56_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm5.6")).unwrap()
-});
-static PYX_ROCM55_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm5.5")).unwrap()
-});
-static PYX_ROCM542_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm5.4.2")).unwrap()
-});
-static PYX_ROCM54_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm5.4")).unwrap()
-});
-static PYX_ROCM53_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm5.3")).unwrap()
-});
-static PYX_ROCM52_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm5.2")).unwrap()
-});
-static PYX_ROCM511_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm5.1.1")).unwrap()
-});
-static PYX_ROCM42_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm4.2")).unwrap()
-});
-static PYX_ROCM41_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm4.1")).unwrap()
-});
-static PYX_ROCM401_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/rocm4.0.1")).unwrap()
-});
-static PYX_XPU_INDEX_URL: LazyLock<IndexUrl> = LazyLock::new(|| {
-    let api_base_url = &*PYX_API_BASE_URL;
-    IndexUrl::from_str(&format!("{api_base_url}/simple/astral-sh/xpu")).unwrap()
-});

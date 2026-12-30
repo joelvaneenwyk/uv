@@ -1,10 +1,13 @@
 use indexmap::IndexMap;
 use itertools::Itertools;
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, Bound};
+use std::collections::{BTreeMap, BTreeSet, Bound};
 use std::ffi::OsStr;
+use std::fmt::Display;
 use std::fmt::Write;
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::str::{self, FromStr};
 use tracing::{debug, trace, warn};
@@ -15,11 +18,16 @@ use walkdir::WalkDir;
 use uv_fs::Simplified;
 use uv_globfilter::{GlobDirFilter, PortableGlobParser};
 use uv_normalize::{ExtraName, PackageName};
-use uv_pep440::{Version, VersionSpecifiers};
+use uv_pep440::{Operator, Version, VersionSpecifiers};
 use uv_pep508::{
-    ExtraOperator, MarkerExpression, MarkerTree, MarkerValueExtra, Requirement, VersionOrUrl,
+    ExtraOperator, MarkerEnvironment, MarkerExpression, MarkerTree, MarkerValueExtra, Pep508Url,
+    Requirement, VerbatimUrl, VersionOrUrl,
 };
-use uv_pypi_types::{Keywords, Metadata23, ProjectUrls, VerbatimParsedUrl};
+use uv_pypi_types::{
+    BuildKind, Identifier, IdentifierParseError, Keywords, Metadata23, ProjectUrls,
+    VerbatimParsedUrl, is_valid_script_name,
+};
+use uv_toml::deserialize_unique_map;
 
 use crate::serde_verbatim::SerdeVerbatim;
 use crate::{BuildBackendSettings, Error, error_on_venv};
@@ -28,8 +36,21 @@ use crate::{BuildBackendSettings, Error, error_on_venv};
 pub(crate) const DEFAULT_EXCLUDES: &[&str] = &["__pycache__", "*.pyc", "*.pyo"];
 
 /// No breaking changes were introduced to the uv build backend since these releases, so we can use
-/// the fast path for them too.
-const COMPATIBLE_VERSIONS: &[&str] = &["0.9.30"];
+/// the fast path for them too. uv 0.14 changed which script entry point names are accepted.
+const COMPATIBLE_VERSIONS: &[&str] = &[];
+
+fn deserialize_optional_dependencies<'de, D, V>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<ExtraName, V>>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    deserialize_unique_map(deserializer, |key: &ExtraName| {
+        format!("duplicate normalized extra name `{key}`")
+    })
+    .map(Some)
+}
 
 #[derive(Debug, Error)]
 pub enum ValidationError {
@@ -59,6 +80,10 @@ pub enum ValidationError {
         "Entrypoint groups must consist of letters and numbers separated by dots, invalid group: {0}"
     )]
     InvalidGroup(String),
+    #[error(
+        "Script entry point name `{0}` must include a non-dot character and consist only of letters, numbers, dots, underscores and dashes"
+    )]
+    InvalidScriptName(String),
     #[error("Use `project.scripts` instead of `project.entry-points.console_scripts`")]
     ReservedScripts,
     #[error("Use `project.gui-scripts` instead of `project.entry-points.gui_scripts`")]
@@ -71,6 +96,27 @@ pub enum ValidationError {
     LicenseFileNotUtf8(String),
     #[error("`project.classifiers` contains an invalid classifier: {0}")]
     InvalidClassifiers(String),
+    #[error("`project.import-namespaces` must not be empty")]
+    EmptyImportNamespaces,
+    #[error("`{field}` entry must not be empty")]
+    EmptyImportName { field: &'static str },
+    #[error("`{field}` entry `{value}` must end with `; private` or nothing, found `{suffix}`")]
+    InvalidImportSuffix {
+        field: &'static str,
+        value: String,
+        suffix: String,
+    },
+    #[error("`{field}` entry `{value}` has an invalid import name")]
+    InvalidImportName {
+        field: &'static str,
+        value: String,
+        #[source]
+        source: IdentifierParseError,
+    },
+    #[error(
+        "`project.import-names` and `project.import-namespaces` must not both contain `{name}`"
+    )]
+    DuplicateImportAcross { name: String },
 }
 
 /// The project is not compatible with a direct uv build.
@@ -91,25 +137,155 @@ pub enum DirectBuildIncompatibility {
     UrlRequirement,
     #[error("`uv_build{0}` is not a known compatible range")]
     IncompatibleRange(VersionSpecifiers),
+    #[error("`uv_build=={0}` does not match the running uv version")]
+    VersionMismatch(Version),
+}
+
+#[derive(Debug, Clone)]
+struct ImportEntry {
+    base: String,
+    is_private: bool,
+}
+
+impl ImportEntry {
+    /// The special case where `import-names = []` in `pyproject.toml` is converted to an empty
+    /// `Import-Name` field.
+    fn empty() -> Self {
+        Self {
+            base: String::new(),
+            is_private: false,
+        }
+    }
+}
+
+impl Display for ImportEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.base.is_empty() {
+            Ok(())
+        } else if self.is_private {
+            write!(f, "{}; private", self.base)
+        } else {
+            write!(f, "{}", self.base)
+        }
+    }
+}
+
+fn parse_import_names(
+    import_names: Option<&[String]>,
+) -> Result<Option<Vec<ImportEntry>>, ValidationError> {
+    let Some(import_names) = import_names else {
+        return Ok(None);
+    };
+    if import_names.is_empty() {
+        return Ok(Some(vec![ImportEntry::empty()]));
+    }
+
+    let import_names = import_names
+        .iter()
+        .map(|value| parse_import_entry(value, "project.import-names"))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(import_names))
+}
+
+fn parse_import_namespaces(
+    import_namespaces: Option<&[String]>,
+) -> Result<Option<Vec<ImportEntry>>, ValidationError> {
+    let Some(import_namespaces) = import_namespaces else {
+        return Ok(None);
+    };
+    if import_namespaces.is_empty() {
+        return Err(ValidationError::EmptyImportNamespaces);
+    }
+
+    let import_namespaces = import_namespaces
+        .iter()
+        .map(|value| parse_import_entry(value, "project.import-namespaces"))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(import_namespaces))
+}
+
+/// Parse `Import-Name` and `Import-Namespace` entries.
+///
+/// An import name(space) is a module path, consisting of identifiers with dots in between, and
+/// an optional `; private` suffix, e.g., `tqdm` or `foo.bar.baz ; private`.
+fn parse_import_entry(value: &str, field: &'static str) -> Result<ImportEntry, ValidationError> {
+    let (name_part, suffix_part) = match value.split_once(';') {
+        Some((name, suffix)) => (name.trim_end(), Some(suffix.trim())),
+        None => (value, None),
+    };
+
+    if name_part.is_empty() {
+        return Err(ValidationError::EmptyImportName { field });
+    }
+
+    let is_private = match suffix_part {
+        Some("private") => true,
+        Some(suffix) => {
+            return Err(ValidationError::InvalidImportSuffix {
+                field,
+                value: value.to_string(),
+                suffix: suffix.to_string(),
+            });
+        }
+        None => false,
+    };
+
+    for segment in name_part.split('.') {
+        Identifier::from_str(segment).map_err(|source| ValidationError::InvalidImportName {
+            field,
+            value: name_part.to_string(),
+            source,
+        })?;
+    }
+
+    Ok(ImportEntry {
+        base: name_part.to_string(),
+        is_private,
+    })
+}
+
+/// A range can select the bundled backend if it includes a known compatible release.
+fn contains_compatible_version(specifiers: &VersionSpecifiers, uv_version: &Version) -> bool {
+    specifiers.contains(uv_version)
+        || COMPATIBLE_VERSIONS.iter().any(|version| {
+            let version =
+                Version::from_str(version).expect("hardcoded version is not PEP 440 compliant");
+            specifiers.contains(&version)
+        })
+}
+
+/// An exact pin requires the requested version even if the bundled backend is compatible.
+fn mismatched_pin<'a>(
+    specifiers: &'a VersionSpecifiers,
+    uv_version: &Version,
+) -> Option<&'a Version> {
+    specifiers.iter().find_map(|specifier| {
+        (*specifier.operator() == Operator::Equal && !specifier.contains(uv_version))
+            .then_some(specifier.version())
+    })
 }
 
 /// Check if the build backend is matching the currently running uv version.
 ///
-/// Example table compatible with uv 0.4.21:
+/// Active exact pins in the backend requirement and constraints must match the running uv version.
+///
+/// Example table compatible with uv 0.14.0:
 ///
 /// ```toml
 /// [build-system]
-/// requires = ["uv_build>=0.4.15,<0.5.0"]
+/// requires = ["uv_build>=0.14.0,<0.15"]
 /// build-backend = "uv_build"
 /// ```
 pub fn check_direct_build(
     source_tree: &Path,
     uv_version: &str,
+    marker_env: &MarkerEnvironment,
+    constraints: impl IntoIterator<Item = Requirement<VerbatimParsedUrl>>,
 ) -> Result<(), DirectBuildIncompatibility> {
     #[derive(Deserialize)]
     #[serde(rename_all = "kebab-case")]
     struct PyProjectToml {
-        build_system: BuildSystem,
+        build_system: BuildSystem<VerbatimParsedUrl>,
     }
 
     let path = source_tree.join("pyproject.toml");
@@ -136,14 +312,6 @@ pub fn check_direct_build(
         ));
     }
 
-    let compatible: Vec<Version> = COMPATIBLE_VERSIONS
-        .iter()
-        .chain([&uv_version])
-        .map(|version| {
-            Version::from_str(version).expect("hardcoded version is not PEP 440 compliant")
-        })
-        .collect();
-
     let [uv_requirement] = &pyproject_toml.build_system.requires.as_slice() else {
         return Err(DirectBuildIncompatibility::MultipleRequires(
             pyproject_toml
@@ -159,24 +327,39 @@ pub fn check_direct_build(
             uv_requirement.name.clone(),
         ));
     }
+    let uv_version = Version::from_str(uv_version).expect("uv version is not PEP 440 compliant");
+    let active = uv_requirement.evaluate_markers(marker_env, &[]);
     match &uv_requirement.version_or_url {
-        None => {
-            // If the user doesn't set any upper bound, we don't help them by not using the fast
-            // path, their build may equally fail if the index version of `uv_build`.
-        }
         Some(VersionOrUrl::Url(_)) => {
             // We can't validate the url.
             return Err(DirectBuildIncompatibility::UrlRequirement);
         }
-        Some(VersionOrUrl::VersionSpecifier(specifier)) => {
-            // If the user doesn't set an upper bound, we don't help them by not using the fast
-            // path, their build may equally fail if the index version of `uv_build`, so we allow
-            // missing upper bounds.
-            if !compatible.iter().any(|version| specifier.contains(version)) {
-                return Err(DirectBuildIncompatibility::IncompatibleRange(
-                    specifier.clone(),
-                ));
-            }
+        Some(VersionOrUrl::VersionSpecifier(specifiers))
+            if active && !contains_compatible_version(specifiers, &uv_version) =>
+        {
+            return Err(DirectBuildIncompatibility::IncompatibleRange(
+                specifiers.clone(),
+            ));
+        }
+        // A missing upper bound warrants a warning when building an sdist, but
+        // doesn't prevent a direct build.
+        None | Some(VersionOrUrl::VersionSpecifier(_)) => {}
+    }
+
+    if !active {
+        return Ok(());
+    }
+
+    for requirement in iter::once((**uv_requirement).clone()).chain(
+        constraints
+            .into_iter()
+            .filter(|constraint| constraint.name == uv_requirement.name),
+    ) {
+        if requirement.evaluate_markers(marker_env, &[])
+            && let Some(VersionOrUrl::VersionSpecifier(specifiers)) = &requirement.version_or_url
+            && let Some(pin) = mismatched_pin(specifiers, &uv_version)
+        {
+            return Err(DirectBuildIncompatibility::VersionMismatch(pin.clone()));
         }
     }
 
@@ -213,7 +396,7 @@ impl<'de> Deserialize<'de> for VerbatimPackageName {
     expecting = "The project table needs to follow \
     https://packaging.python.org/en/latest/guides/writing-pyproject-toml"
 )]
-pub struct PyProjectToml {
+pub(crate) struct PyProjectToml {
     /// Project metadata
     project: Project,
     /// uv-specific configuration
@@ -244,40 +427,33 @@ impl PyProjectToml {
         self.project.readme.as_ref()
     }
 
-    /// The license files that need to be included in the source distribution.
-    pub(crate) fn license_files_source_dist(&self) -> impl Iterator<Item = &str> {
-        let license_file = self
-            .project
+    /// The pre-PEP 639 license file, which is included in the source distribution.
+    pub(crate) fn legacy_license_file(&self) -> Option<&str> {
+        self.project
             .license
             .as_ref()
             .and_then(|license| license.file())
-            .into_iter();
-        let license_files = self
-            .project
-            .license_files
-            .iter()
-            .flatten()
-            .map(String::as_str);
-        license_files.chain(license_file)
     }
 
-    /// The license files that need to be included in the wheel.
-    pub(crate) fn license_files_wheel(&self) -> impl Iterator<Item = &str> {
-        // The pre-PEP 639 `license = { file = "..." }` is included inline in `METADATA`.
-        self.project
-            .license_files
-            .iter()
-            .flatten()
-            .map(String::as_str)
+    /// Borrow the configured settings, or construct defaults when the table is absent.
+    pub(crate) fn settings(&self) -> Cow<'_, BuildBackendSettings> {
+        self.tool
+            .as_ref()
+            .and_then(|tool| tool.uv.as_ref())
+            .and_then(|uv| uv.build_backend.as_ref())
+            .map_or_else(
+                || Cow::Owned(BuildBackendSettings::default()),
+                Cow::Borrowed,
+            )
     }
 
-    pub(crate) fn settings(&self) -> Option<&BuildBackendSettings> {
-        self.tool.as_ref()?.uv.as_ref()?.build_backend.as_ref()
-    }
-
-    /// See [`BuildSystem::check_build_system`].
-    pub fn check_build_system(&self, uv_version: &str) -> Vec<String> {
-        self.build_system.check_build_system(uv_version)
+    /// Warn if the build-system table is inconsistent with the running backend.
+    pub(crate) fn warn_build_system(&self, uv_version: &str, build_kind: BuildKind) {
+        if uv_warnings::is_enabled() {
+            for warning in self.build_system.check_build_system(uv_version, build_kind) {
+                warn_user_once!("{warning}");
+            }
+        }
     }
 
     /// Validate and convert a `pyproject.toml` to core metadata.
@@ -354,6 +530,25 @@ impl PyProjectToml {
             return Err(ValidationError::Dynamic.into());
         }
 
+        let import_names = parse_import_names(self.project.import_names.as_deref())?;
+        let import_namespaces = parse_import_namespaces(self.project.import_namespaces.as_deref())?;
+
+        if let (Some(import_names), Some(import_namespaces)) = (&import_names, &import_namespaces) {
+            let import_name_set: BTreeSet<_> = import_names
+                .iter()
+                .map(|entry| entry.base.as_str())
+                .collect();
+            if let Some(overlap) = import_namespaces
+                .iter()
+                .find(|entry| import_name_set.contains(entry.base.as_str()))
+            {
+                return Err(ValidationError::DuplicateImportAcross {
+                    name: overlap.base.clone(),
+                }
+                .into());
+            }
+        }
+
         let author = self
             .project
             .authors
@@ -416,9 +611,13 @@ impl PyProjectToml {
             .filter(|maintainer_email| !maintainer_email.is_empty());
 
         // Using PEP 639 bumps the METADATA version
-        let metadata_version = if self.project.license_files.is_some()
-            || matches!(self.project.license, Some(License::Spdx(_)))
-        {
+        let uses_pep639 = self.project.license_files.is_some()
+            || matches!(self.project.license, Some(License::Spdx(_)));
+        let uses_pep794 = import_names.is_some() || import_namespaces.is_some();
+        let metadata_version = if uses_pep794 {
+            debug!("Found import name metadata declarations, using METADATA 2.5");
+            "2.5"
+        } else if uses_pep639 {
             debug!("Found PEP 639 license declarations, using METADATA 2.4");
             "2.4"
         } else {
@@ -449,18 +648,35 @@ impl PyProjectToml {
                             .iter()
                             .flat_map(|(extra, requirements)| {
                                 requirements.iter().cloned().map(|mut requirement| {
-                                    requirement.marker.and(MarkerTree::expression(
-                                        MarkerExpression::Extra {
+                                    requirement.marker = requirement.marker.and(
+                                        MarkerTree::expression(MarkerExpression::Extra {
                                             operator: ExtraOperator::Equal,
                                             name: MarkerValueExtra::Extra(extra.clone()),
-                                        },
-                                    ));
+                                        }),
+                                    );
                                     requirement
                                 })
                             })
                     },
                 ))
                 .collect::<Vec<_>>();
+
+        let import_names = import_names
+            .map(|import_names| {
+                import_names
+                    .into_iter()
+                    .map(|entry| entry.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let import_namespaces = import_namespaces
+            .map(|import_namespaces| {
+                import_namespaces
+                    .into_iter()
+                    .map(|entry| entry.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         Ok(Metadata23 {
             metadata_version: metadata_version.to_string(),
@@ -491,7 +707,6 @@ impl PyProjectToml {
                 .cloned()
                 .map(Into::into)
                 .collect(),
-
             requires_dist: requires_dist.iter().map(ToString::to_string).collect(),
             provides_extra: extras.iter().map(ToString::to_string).collect(),
             // Not commonly set.
@@ -507,6 +722,8 @@ impl PyProjectToml {
             requires_external: vec![],
             project_urls,
             dynamic: vec![],
+            import_names,
+            import_namespaces,
         })
     }
 
@@ -547,13 +764,11 @@ impl PyProjectToml {
             // Track whether each user-specified glob matched so we can flag the unmatched ones.
             let mut license_globs_matched = vec![false; license_globs_parsed.len()];
 
-            let license_globs =
-                GlobDirFilter::from_globs(&license_globs_parsed).map_err(|err| {
-                    Error::GlobSetTooLarge {
-                        field: "project.license-files".to_string(),
-                        source: err,
-                    }
-                })?;
+            let license_globs = GlobDirFilter::from_globs(license_globs_parsed.clone());
+            let license_globs = license_globs.map_err(|err| Error::GlobSetTooLarge {
+                field: "project.license-files".to_string(),
+                source: err,
+            })?;
 
             for entry in WalkDir::new(root)
                 .sort_by_file_name()
@@ -577,18 +792,8 @@ impl PyProjectToml {
                     .strip_prefix(root)
                     .expect("walkdir starts with root");
 
-                if !license_globs.match_path(relative) {
-                    trace!("Not a license files match: {}", relative.user_display());
-                    continue;
-                }
-
-                let file_type = entry.file_type();
-
-                if !(file_type.is_file() || file_type.is_symlink()) {
-                    trace!(
-                        "Not a file or symlink in license files match: {}",
-                        relative.user_display()
-                    );
+                if !license_globs.match_file(relative) || !entry.path().is_file() {
+                    trace!("Not a license file match: {}", relative.user_display());
                     continue;
                 }
 
@@ -682,44 +887,42 @@ impl PyProjectToml {
     ///
     /// Returns `None` if no entrypoints were defined.
     pub(crate) fn to_entry_points(&self) -> Result<Option<String>, ValidationError> {
-        let mut writer = String::new();
-
-        if self.project.scripts.is_none()
-            && self.project.gui_scripts.is_none()
-            && self.project.entry_points.is_none()
-        {
+        let has_scripts = self.project.scripts.is_some() || self.project.gui_scripts.is_some();
+        if !has_scripts && self.project.entry_points.is_none() {
             return Ok(None);
         }
 
+        let mut writer = String::new();
         if let Some(scripts) = &self.project.scripts {
-            Self::write_group(&mut writer, "console_scripts", scripts)?;
+            Self::write_group(&mut writer, "console_scripts", scripts, true)?;
         }
         if let Some(gui_scripts) = &self.project.gui_scripts {
-            Self::write_group(&mut writer, "gui_scripts", gui_scripts)?;
+            Self::write_group(&mut writer, "gui_scripts", gui_scripts, true)?;
         }
         for (group, entries) in self.project.entry_points.iter().flatten() {
-            if group == "console_scripts" {
-                return Err(ValidationError::ReservedScripts);
-            }
-            if group == "gui_scripts" {
-                return Err(ValidationError::ReservedGuiScripts);
-            }
-            Self::write_group(&mut writer, group, entries)?;
+            let inherited_by_scripts = match group.as_str() {
+                "console_scripts" => return Err(ValidationError::ReservedScripts),
+                "gui_scripts" => return Err(ValidationError::ReservedGuiScripts),
+                // Even empty script sections inherit the entries in [DEFAULT].
+                "DEFAULT" => has_scripts,
+                _ => false,
+            };
+            Self::write_group(&mut writer, group, entries, inherited_by_scripts)?;
         }
         Ok(Some(writer))
     }
 
     /// Write a group to `entry_points.txt`.
-    fn write_group<'a>(
+    fn write_group(
         writer: &mut String,
         group: &str,
-        entries: impl IntoIterator<Item = (&'a String, &'a String)>,
+        entries: &BTreeMap<String, String>,
+        validate_script_names: bool,
     ) -> Result<(), ValidationError> {
         if !group
             .chars()
             .next()
-            .map(|c| c.is_alphanumeric() || c == '_')
-            .unwrap_or(false)
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
             || !group
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '.' || c == '_')
@@ -729,9 +932,13 @@ impl PyProjectToml {
 
         let _ = writeln!(writer, "[{group}]");
         for (name, object_reference) in entries {
-            if !name
+            if validate_script_names {
+                if !is_valid_script_name(name) {
+                    return Err(ValidationError::InvalidScriptName(name.clone()));
+                }
+            } else if !name
                 .chars()
-                .all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_')
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
             {
                 warn!(
                     "Entrypoint names should consist of letters, numbers, dots, underscores and \
@@ -803,7 +1010,16 @@ struct Project {
     /// The dependencies of the project.
     dependencies: Option<Vec<Requirement>>,
     /// The optional dependencies of the project.
+    #[serde(default, deserialize_with = "deserialize_optional_dependencies")]
     optional_dependencies: Option<BTreeMap<ExtraName, Vec<Requirement>>>,
+    /// Import names exclusively provided by the project.
+    ///
+    /// From PEP 794.
+    import_names: Option<Vec<String>>,
+    /// Import namespaces provided by the project.
+    ///
+    /// From PEP 794.
+    import_namespaces: Option<Vec<String>>,
     /// Specifies which fields listed by PEP 621 were intentionally unspecified so another tool
     /// can/will provide such metadata dynamically.
     ///
@@ -877,13 +1093,7 @@ impl License {
 ///
 /// The entry is derived from the email format of `John Doe <john.doe@example.net>`. You need to
 /// provide at least name or email.
-#[derive(Deserialize, Debug, Clone)]
-// deny_unknown_fields prevents using the name field when the email is not a string.
-#[serde(
-    untagged,
-    deny_unknown_fields,
-    expecting = "a table with 'name' and/or 'email' keys"
-)]
+#[derive(Debug, Clone)]
 pub(crate) enum Contact {
     /// TODO(konsti): RFC 822 validation.
     NameEmail { name: String, email: String },
@@ -891,6 +1101,58 @@ pub(crate) enum Contact {
     Name { name: String },
     /// TODO(konsti): RFC 822 validation.
     Email { email: String },
+}
+
+impl<'de> Deserialize<'de> for Contact {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(default, deserialize_with = "deserialize_string")]
+            name: Option<String>,
+            #[serde(default, deserialize_with = "deserialize_string")]
+            email: Option<String>,
+        }
+
+        fn deserialize_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            String::deserialize(deserializer).map(Some)
+        }
+
+        struct ContactVisitor;
+
+        impl<'de> Visitor<'de> for ContactVisitor {
+            type Value = Contact;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a table with 'name' and/or 'email' keys")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let Fields { name, email } = Fields::deserialize(MapAccessDeserializer::new(map))?;
+                match (name, email) {
+                    (Some(name), Some(email)) => Ok(Contact::NameEmail { name, email }),
+                    (Some(name), None) => Ok(Contact::Name { name }),
+                    (None, Some(email)) => Ok(Contact::Email { email }),
+                    (None, None) => Err(serde::de::Error::custom(
+                        "a table with 'name' and/or 'email' keys",
+                    )),
+                }
+            }
+        }
+
+        deserializer
+            .deserialize_map(ContactVisitor)
+            .map_err(|_| serde::de::Error::custom("a table with 'name' and/or 'email' keys"))
+    }
 }
 
 /// A trove classifier as originally specified in PEP 301.
@@ -953,11 +1215,14 @@ pub(crate) struct ToolUv {
 }
 
 /// The `[build-system]` section of a pyproject.toml as specified in PEP 517.
+///
+/// The frontend resolves these dependencies. Only direct-build validation needs to classify URLs
+/// as distributions that uv can install.
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-struct BuildSystem {
+#[serde(rename_all = "kebab-case", bound(deserialize = ""))]
+struct BuildSystem<T: Pep508Url = VerbatimUrl> {
     /// PEP 508 dependencies required to execute the build system.
-    requires: Vec<SerdeVerbatim<Requirement<VerbatimParsedUrl>>>,
+    requires: Vec<SerdeVerbatim<Requirement<T>>>,
     /// A string naming a Python object that will be used to perform the build.
     build_backend: Option<String>,
     /// <https://peps.python.org/pep-0517/#in-tree-build-backends>
@@ -972,10 +1237,10 @@ impl BuildSystem {
     ///
     /// ```toml
     /// [build-system]
-    /// requires = ["uv_build>=0.4.15,<0.5.0"]
+    /// requires = ["uv_build>=0.14.0,<0.15"]
     /// build-backend = "uv_build"
     /// ```
-    pub(crate) fn check_build_system(&self, uv_version: &str) -> Vec<String> {
+    fn check_build_system(&self, uv_version: &str, build_kind: BuildKind) -> Vec<String> {
         let mut warnings = Vec::new();
         if self.build_backend.as_deref() != Some("uv_build") {
             warnings.push(format!(
@@ -986,9 +1251,6 @@ impl BuildSystem {
 
         let uv_version =
             Version::from_str(uv_version).expect("uv's own version is not PEP 440 compliant");
-        let next_minor = uv_version.release().get(1).copied().unwrap_or_default() + 1;
-        let next_breaking = Version::new([0, next_minor]);
-
         let [uv_requirement] = &self.requires.as_slice() else {
             warnings.push(format!(
                 "Expected `build-system.requires` to contain only `uv_build`, found `{}`",
@@ -1009,27 +1271,27 @@ impl BuildSystem {
                 // We can't validate the url
                 true
             }
-            Some(VersionOrUrl::VersionSpecifier(specifier)) => {
-                // We don't check how wide the range is (that's up to the user), we just
-                // check that the current version is compliant, to avoid accidentally using a
-                // too new or too old uv, and we check that an upper bound exists. The latter
-                // is very important to allow making breaking changes in uv without breaking
-                // the existing immutable source distributions on pypi.
-                if !specifier.contains(&uv_version) {
+            Some(VersionOrUrl::VersionSpecifier(specifiers)) => {
+                if !contains_compatible_version(specifiers, &uv_version)
+                    || mismatched_pin(specifiers, &uv_version).is_some()
+                {
                     // This is allowed to happen when testing prereleases, but we should still warn.
                     warnings.push(format!(
-                        r#"`build_system.requires = ["{uv_requirement}"]` does not contain the
-                        current uv version {uv_version}"#,
+                        "`build_system.requires = [\"{uv_requirement}\"]` does not contain the \
+                        current uv version {uv_version}",
                     ));
                 }
-                Ranges::from(specifier.clone())
+                // Published source distributions need an upper bound so future breaking
+                // changes to `uv_build` don't break their builds.
+                Ranges::from(specifiers.clone())
                     .bounding_range()
-                    .map(|bounding_range| bounding_range.1 != Bound::Unbounded)
-                    .unwrap_or(false)
+                    .is_some_and(|bounding_range| bounding_range.1 != Bound::Unbounded)
             }
         };
 
-        if !bounded {
+        if matches!(build_kind, BuildKind::Sdist) && !bounded {
+            let next_minor = uv_version.release().get(1).copied().unwrap_or_default() + 1;
+            let next_breaking = Version::new([0, next_minor]);
             warnings.push(format!(
                 "`build_system.requires = [\"{}\"]` is missing an \
                 upper bound on the `uv_build` version such as `<{next_breaking}`. \
@@ -1052,6 +1314,8 @@ mod tests {
     use insta::assert_snapshot;
     use std::iter;
     use tempfile::TempDir;
+    use test_case::test_case;
+    use uv_pep508::MarkerEnvironmentBuilder;
 
     fn extend_project(payload: &str) -> String {
         formatdoc! {r#"
@@ -1073,6 +1337,56 @@ mod tests {
             let _ = write!(formatted, "\n  Caused by: {source}");
         }
         formatted
+    }
+
+    /// A valid name must not make an invalid email acceptable.
+    #[test]
+    fn contact_invalid_email() {
+        let contents = extend_project(r#"authors = [{ name = "Ferris", email = 42 }]"#);
+        assert_snapshot!(toml::from_str::<PyProjectToml>(&contents).unwrap_err(), @r#"
+        TOML parse error at line 4, column 11
+          |
+        4 | authors = [{ name = "Ferris", email = 42 }]
+          |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        a table with 'name' and/or 'email' keys
+        "#);
+    }
+
+    #[test]
+    fn contact_unknown_field() {
+        let contents =
+            extend_project(r#"maintainers = [{ email = "ferris@example.org", extra = true }]"#);
+        assert_snapshot!(toml::from_str::<PyProjectToml>(&contents).unwrap_err(), @r#"
+        TOML parse error at line 4, column 15
+          |
+        4 | maintainers = [{ email = "ferris@example.org", extra = true }]
+          |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        a table with 'name' and/or 'email' keys
+        "#);
+    }
+
+    #[test]
+    fn contact_empty() {
+        let contents = extend_project("authors = [{}]");
+        assert_snapshot!(toml::from_str::<PyProjectToml>(&contents).unwrap_err(), @r#"
+        TOML parse error at line 4, column 11
+          |
+        4 | authors = [{}]
+          |           ^^^^
+        a table with 'name' and/or 'email' keys
+        "#);
+    }
+
+    #[test]
+    fn contact_sequence() {
+        let contents = extend_project(r#"authors = [["Ferris", "ferris@example.org"]]"#);
+        assert_snapshot!(toml::from_str::<PyProjectToml>(&contents).unwrap_err(), @r#"
+        TOML parse error at line 4, column 11
+          |
+        4 | authors = [["Ferris", "ferris@example.org"]]
+          |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        a table with 'name' and/or 'email' keys
+        "#);
     }
 
     #[test]
@@ -1218,6 +1532,114 @@ mod tests {
 
         [bar_group]
         foo-bar = foo:bar
+        ");
+    }
+
+    #[test]
+    fn import_names_metadata() {
+        let temp_dir = TempDir::new().unwrap();
+        let contents = extend_project(indoc! {r#"
+            import-names = ["spam", "spam.eggs ; private", "mod.tools.cli"]
+            import-namespaces = ["mod", "mod.tools"]
+        "#});
+        let pyproject_toml: PyProjectToml = toml::from_str(&contents).unwrap();
+        let metadata = pyproject_toml.to_metadata(temp_dir.path()).unwrap();
+
+        assert_snapshot!(metadata.core_metadata_format(), @"
+        Metadata-Version: 2.5
+        Name: hello-world
+        Version: 0.1.0
+        Import-Name: spam
+        Import-Name: spam.eggs; private
+        Import-Name: mod.tools.cli
+        Import-Namespace: mod
+        Import-Namespace: mod.tools
+        ");
+    }
+
+    #[test]
+    fn import_names_empty_list() {
+        let temp_dir = TempDir::new().unwrap();
+        let contents = extend_project(indoc! {r"
+            import-names = []
+        "});
+        let pyproject_toml: PyProjectToml = toml::from_str(&contents).unwrap();
+        let metadata = pyproject_toml.to_metadata(temp_dir.path()).unwrap();
+
+        assert_snapshot!(metadata.core_metadata_format(), @"
+        Metadata-Version: 2.5
+        Name: hello-world
+        Version: 0.1.0
+        Import-Name:
+        ");
+    }
+
+    #[test]
+    fn import_names_empty_string() {
+        let temp_dir = TempDir::new().unwrap();
+        let contents = extend_project(indoc! {r#"
+            import-names = [""]
+        "#});
+        let pyproject_toml: PyProjectToml = toml::from_str(&contents).unwrap();
+        let err = pyproject_toml
+            .to_metadata(temp_dir.path())
+            .map(|_| ())
+            .unwrap_err();
+        assert_snapshot!(format_err(err), @"
+        Invalid project metadata
+          Caused by: `project.import-names` entry must not be empty
+        ");
+    }
+
+    #[test]
+    fn import_namespaces_empty_string() {
+        let temp_dir = TempDir::new().unwrap();
+        let contents = extend_project(indoc! {r#"
+            import-namespaces = [""]
+        "#});
+        let pyproject_toml: PyProjectToml = toml::from_str(&contents).unwrap();
+        let err = pyproject_toml
+            .to_metadata(temp_dir.path())
+            .map(|_| ())
+            .unwrap_err();
+        assert_snapshot!(format_err(err), @"
+        Invalid project metadata
+          Caused by: `project.import-namespaces` entry must not be empty
+        ");
+    }
+
+    #[test]
+    fn import_names_dotted_without_prefix() {
+        let temp_dir = TempDir::new().unwrap();
+        let contents = extend_project(indoc! {r#"
+            import-names = ["spam.eggs"]
+        "#});
+        let pyproject_toml: PyProjectToml = toml::from_str(&contents).unwrap();
+        let metadata = pyproject_toml.to_metadata(temp_dir.path()).unwrap();
+
+        assert_snapshot!(metadata.core_metadata_format(), @"
+        Metadata-Version: 2.5
+        Name: hello-world
+        Version: 0.1.0
+        Import-Name: spam.eggs
+        ");
+    }
+
+    #[test]
+    fn import_names_overlap() {
+        let temp_dir = TempDir::new().unwrap();
+        let contents = extend_project(indoc! {r#"
+            import-names = ["spam"]
+            import-namespaces = ["spam"]
+        "#});
+        let pyproject_toml: PyProjectToml = toml::from_str(&contents).unwrap();
+        let err = pyproject_toml
+            .to_metadata(temp_dir.path())
+            .map(|_| ())
+            .unwrap_err();
+        assert_snapshot!(format_err(err), @"
+        Invalid project metadata
+          Caused by: `project.import-names` and `project.import-namespaces` must not both contain `spam`
         ");
     }
 
@@ -1418,8 +1840,24 @@ mod tests {
         let contents = extend_project("");
         let pyproject_toml: PyProjectToml = toml::from_str(&contents).unwrap();
         assert_snapshot!(
-            pyproject_toml.check_build_system("0.4.15+test").join("\n"),
+            pyproject_toml
+                .build_system
+                .check_build_system("0.4.15+test", BuildKind::Wheel)
+                .join("\n"),
             @""
+        );
+    }
+
+    #[test]
+    fn build_system_mismatched_pin() {
+        let build_system: BuildSystem = toml::from_str(indoc! {r#"
+            requires = ["uv_build==0.11.33"]
+            build-backend = "uv_build"
+        "#})
+        .expect("valid build system");
+        assert_snapshot!(
+            build_system.check_build_system("0.13.0", BuildKind::Wheel).join("\n"),
+            @r#"`build_system.requires = ["uv-build==0.11.33"]` does not contain the current uv version 0.13.0"#
         );
     }
 
@@ -1436,7 +1874,24 @@ mod tests {
         "#};
         let pyproject_toml: PyProjectToml = toml::from_str(contents).unwrap();
         assert_snapshot!(
-            pyproject_toml.check_build_system("0.4.15+test").join("\n"),
+            pyproject_toml
+                .build_system
+                .check_build_system("0.4.15+test", BuildKind::Wheel)
+                .join("\n"),
+            @""
+        );
+        assert_snapshot!(
+            pyproject_toml
+                .build_system
+                .check_build_system("0.4.15+test", BuildKind::Editable)
+                .join("\n"),
+            @""
+        );
+        assert_snapshot!(
+            pyproject_toml
+                .build_system
+                .check_build_system("0.4.15+test", BuildKind::Sdist)
+                .join("\n"),
             @r#"`build_system.requires = ["uv_build"]` is missing an upper bound on the `uv_build` version such as `<0.5`. Without bounding the `uv_build` version, the source distribution will break when a future, breaking version of `uv_build` is released."#
         );
     }
@@ -1454,7 +1909,10 @@ mod tests {
         "#};
         let pyproject_toml: PyProjectToml = toml::from_str(contents).unwrap();
         assert_snapshot!(
-            pyproject_toml.check_build_system("0.4.15+test").join("\n"),
+            pyproject_toml
+                .build_system
+                .check_build_system("0.4.15+test", BuildKind::Wheel)
+                .join("\n"),
             @"Expected `build-system.requires` to contain only `uv_build`, found `uv-build>=0.4.15,<0.5.0`, `wheel`"
         );
     }
@@ -1472,7 +1930,10 @@ mod tests {
         "#};
         let pyproject_toml: PyProjectToml = toml::from_str(contents).unwrap();
         assert_snapshot!(
-            pyproject_toml.check_build_system("0.4.15+test").join("\n"),
+            pyproject_toml
+                .build_system
+                .check_build_system("0.4.15+test", BuildKind::Wheel)
+                .join("\n"),
             @"Expected `build-system.requires` to be `uv_build`, found `setuptools`"
         );
     }
@@ -1490,7 +1951,10 @@ mod tests {
         "#};
         let pyproject_toml: PyProjectToml = toml::from_str(contents).unwrap();
         assert_snapshot!(
-            pyproject_toml.check_build_system("0.4.15+test").join("\n"),
+            pyproject_toml
+                .build_system
+                .check_build_system("0.4.15+test", BuildKind::Wheel)
+                .join("\n"),
             @r#"`build_system.build-backend` was expected to be `"uv_build"`, not `"setuptools"`"#
         );
     }
@@ -1509,6 +1973,24 @@ mod tests {
         Name: hello-world
         Version: 0.1.0
         ");
+    }
+
+    #[test]
+    fn reject_colliding_optional_dependency_names() {
+        let contents = extend_project(indoc! {r#"
+            [project.optional-dependencies]
+            foo-bar = ["anyio"]
+            foo_bar = ["iniconfig"]
+        "#});
+
+        let err = toml::from_str::<PyProjectToml>(&contents).unwrap_err();
+        assert_snapshot!(err.to_string(), @r#"
+        TOML parse error at line 4, column 1
+          |
+        4 | [project.optional-dependencies]
+          | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        duplicate normalized extra name `foo-bar`
+        "#);
     }
 
     #[test]
@@ -1622,22 +2104,18 @@ mod tests {
         ");
     }
 
-    #[test]
-    fn invalid_classifier() {
-        for tc in [
-            "",
-            " ",
-            "\n",
-            "NotAClassifier",
-            "Foo ::  :: Bar",
-            "Foo :: Bar :: ",
-            " :: Foo :: Bar",
-        ] {
-            assert!(
-                Classifier::from_str(tc).is_err(),
-                "expected `{tc}` to be an invalid classifier"
-            );
-        }
+    #[test_case(""; "empty")]
+    #[test_case(" "; "space")]
+    #[test_case("\n"; "newline")]
+    #[test_case("NotAClassifier"; "unknown")]
+    #[test_case("Foo ::  :: Bar"; "empty_middle_component")]
+    #[test_case("Foo :: Bar :: "; "empty_final_component")]
+    #[test_case(" :: Foo :: Bar"; "empty_initial_component")]
+    fn invalid_classifier(classifier: &str) {
+        assert!(
+            Classifier::from_str(classifier).is_err(),
+            "expected `{classifier}` to be an invalid classifier"
+        );
     }
 
     /// Test that we produce a reasonable parse error when a pyproject.toml contains an invalid classifier.
@@ -1683,6 +2161,35 @@ mod tests {
         format_err(err)
     }
 
+    // Rust considers the combining mark U+0345 alphabetic. Python's word characters exclude it.
+    #[test_case("[project.scripts]", "a\u{0345}"; "console script with combining mark")]
+    #[test_case("[project.gui-scripts]", "a\u{0345}"; "GUI script with combining mark")]
+    #[test_case("[project.scripts]", "..."; "only dots")]
+    #[test_case("scripts = {}\n[project.entry-points.DEFAULT]", "a\u{0345}"; "inherited console script")]
+    #[test_case("gui-scripts = {}\n[project.entry-points.DEFAULT]", "foo+bar"; "inherited GUI script")]
+    fn invalid_script_name(header: &str, name: &str) {
+        let contents = extend_project(&formatdoc! {r#"
+            {header}
+            "{name}" = "pkg:main"
+        "#});
+        let pyproject = toml::from_str::<PyProjectToml>(&contents).expect("valid project TOML");
+        assert!(matches!(
+            pyproject.to_entry_points(),
+            Err(ValidationError::InvalidScriptName(invalid)) if invalid == name
+        ));
+    }
+
+    #[test_case("[project.entry-points.DEFAULT]"; "defaults without scripts")]
+    #[test_case("scripts = {}\n[project.entry-points.default]"; "case-sensitive default group")]
+    fn allows_non_script_entry_point_name(header: &str) {
+        let contents = extend_project(&formatdoc! {r#"
+            {header}
+            "foo+bar" = "pkg:main"
+        "#});
+        let pyproject = toml::from_str::<PyProjectToml>(&contents).expect("valid project TOML");
+        assert!(pyproject.to_entry_points().is_ok());
+    }
+
     #[test]
     fn invalid_entry_point_group() {
         let contents = extend_project(indoc! {r#"
@@ -1713,6 +2220,23 @@ mod tests {
         assert_snapshot!(script_error(&contents), @"Use `project.gui-scripts` instead of `project.entry-points.gui_scripts`");
     }
 
+    fn marker_environment() -> MarkerEnvironment {
+        MarkerEnvironment::try_from(MarkerEnvironmentBuilder {
+            implementation_name: "cpython",
+            implementation_version: "3.12.0",
+            os_name: "posix",
+            platform_machine: "x86_64",
+            platform_python_implementation: "CPython",
+            platform_release: "6.8.0",
+            platform_system: "Linux",
+            platform_version: "1",
+            python_full_version: "3.12.0",
+            python_version: "3.12",
+            sys_platform: "linux",
+        })
+        .expect("valid marker environment")
+    }
+
     #[test]
     fn check_direct_build_ok() {
         let temp_dir = TempDir::new().unwrap();
@@ -1729,7 +2253,7 @@ mod tests {
             "#},
         )
         .unwrap();
-        check_direct_build(temp_dir.path(), "0.10.0").unwrap();
+        check_direct_build(temp_dir.path(), "0.10.0", &marker_environment(), []).unwrap();
     }
 
     #[test]
@@ -1741,7 +2265,7 @@ mod tests {
         )
         .unwrap();
         assert_snapshot!(
-            check_direct_build(temp_dir.path(), "0.10.0").unwrap_err(),
+            check_direct_build(temp_dir.path(), "0.10.0", &marker_environment(), []).unwrap_err(),
             @r#"
             its `pyproject.toml` failed to parse: TOML parse error at line 1, column 9
               |
@@ -1769,7 +2293,7 @@ mod tests {
         )
         .unwrap();
         assert_snapshot!(
-            check_direct_build(temp_dir.path(), "0.10.0").unwrap_err(),
+            check_direct_build(temp_dir.path(), "0.10.0", &marker_environment(), []).unwrap_err(),
             @"`build_system.build-backend` is not `uv_build`, but `setuptools`"
         );
     }
@@ -1791,7 +2315,7 @@ mod tests {
         )
         .unwrap();
         assert_snapshot!(
-            check_direct_build(temp_dir.path(), "0.10.0").unwrap_err(),
+            check_direct_build(temp_dir.path(), "0.10.0", &marker_environment(), []).unwrap_err(),
             @"`build-system.requires` is not exactly `uv_build`, but `uv-build>=0.10.0,<0.11`, `wheel`"
         );
     }
@@ -1813,7 +2337,7 @@ mod tests {
         )
         .unwrap();
         assert_snapshot!(
-            check_direct_build(temp_dir.path(), "0.10.0").unwrap_err(),
+            check_direct_build(temp_dir.path(), "0.10.0", &marker_environment(), []).unwrap_err(),
             @"`build-system.requires` is not `uv_build`, but `setuptools`"
         );
     }
@@ -1835,9 +2359,51 @@ mod tests {
         )
         .unwrap();
         assert_snapshot!(
-            check_direct_build(temp_dir.path(), "0.10.0").unwrap_err(),
+            check_direct_build(temp_dir.path(), "0.10.0", &marker_environment(), []).unwrap_err(),
             @"`build_system.requires` uses a URL requirement"
         );
+    }
+
+    #[test]
+    fn build_system_frontend_url() -> Result<(), Error> {
+        let _preview = uv_preview::test::with_features(&[]);
+        let source = TempDir::new()?;
+        fs_err::write(
+            source.path().join("pyproject.toml"),
+            indoc! {r#"
+                [project]
+                name = "hello-world"
+                version = "0.1.0"
+
+                [build-system]
+                requires = ["uv_build @ hg+https://example.com/uv-build"]
+                build-backend = "uv_build"
+            "#},
+        )?;
+        let output = TempDir::new()?;
+        let dist_info = crate::metadata(source.path(), output.path(), "0.13.1")?;
+        assert_snapshot!(
+            fs_err::read_to_string(output.path().join(dist_info).join("METADATA"))?,
+            @"
+            Metadata-Version: 2.3
+            Name: hello-world
+            Version: 0.1.0
+            "
+        );
+        assert_snapshot!(
+            check_direct_build(source.path(), "0.13.1", &marker_environment(), [])
+                .expect_err("direct builds require a URL supported by uv"),
+            @r#"
+            its `pyproject.toml` failed to parse: TOML parse error at line 6, column 12
+              |
+            6 | requires = ["uv_build @ hg+https://example.com/uv-build"]
+              |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+            Unsupported URL prefix `hg` in URL `hg+https://example.com/uv-build` (Mercurial is not supported)
+            uv_build @ hg+https://example.com/uv-build
+                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+            "#
+        );
+        Ok(())
     }
 
     #[test]
@@ -1857,8 +2423,34 @@ mod tests {
         )
         .unwrap();
         assert_snapshot!(
-            check_direct_build(temp_dir.path(), "0.10.0").unwrap_err(),
+            check_direct_build(temp_dir.path(), "0.10.0", &marker_environment(), []).unwrap_err(),
             @"`uv_build>=0.5.0, <0.6` is not a known compatible range"
+        );
+    }
+
+    #[test]
+    fn update_compatibility_for_breaking_release() {
+        // Handle the case where we made a breaking change to the build backend.
+        // Feel free to update the heuristic if it doesn't suit the current compatibility rules
+        // anymore.
+        if COMPATIBLE_VERSIONS.is_empty() {
+            return;
+        }
+
+        let current_version = Version::from_str(uv_version::version()).unwrap();
+        // Versions are ordered from oldest to latest
+        let last_compatible =
+            Version::from_str(COMPATIBLE_VERSIONS[COMPATIBLE_VERSIONS.len() - 1]).unwrap();
+        // uv is versioned as `0.<minor>.<patch>`, so a breaking release bumps the minor segment.
+        // The newest compatible version belongs to the current or immediately preceding minor.
+        // Including the current minor lets us record compatibility before the version bump.
+        assert!(
+            last_compatible.release()[1] == current_version.release()[1]
+                || last_compatible.release()[1] + 1 == current_version.release()[1],
+            "Please update the list of compatible versions for the uv build backend: \
+            If there was no breaking change in uv-build, add the last release before the \
+            breaking release to `COMPATIBLE_VERSIONS`, otherwise reset `COMPATIBLE_VERSIONS` \
+            to an empty list"
         );
     }
 }

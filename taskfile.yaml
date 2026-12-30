@@ -3,13 +3,12 @@
 version: "3"
 
 vars:
-  NIGHTLY: nightly-2025-11-02
   TRAMPOLINE_CRATE: crates/uv-trampoline
   TRAMPOLINE_DEST: crates/uv-trampoline-builder/trampolines
 
 tasks:
   default:
-    desc: Set up environment, build trampolines, and copy to target folder
+    desc: Build and copy local development trampolines for all architectures
     cmds:
       - task: setup
       - task: trampoline:build
@@ -27,24 +26,28 @@ tasks:
       - task: setup:targets
       - task: setup:cargo-xwin
 
+  # Run rustup and cargo here so they use the crate's rust-toolchain.toml.
   setup:toolchain:
+    dir: "{{.TRAMPOLINE_CRATE}}"
     desc: Install the required nightly toolchain (no self-update to avoid file lock)
     cmds:
-      - rustup toolchain install {{.NIGHTLY}} --no-self-update
+      - rustup toolchain install --no-self-update
 
   setup:rust-src:
+    dir: "{{.TRAMPOLINE_CRATE}}"
     desc: Add rust-src component for the current platform
     aliases:
       ["setup:rust-src:linux", "setup:rust-src:macos", "setup:rust-src:windows"]
     cmds:
-      - rustup component add rust-src --toolchain {{.NIGHTLY}}
+      - rustup component add rust-src
 
   setup:targets:
+    dir: "{{.TRAMPOLINE_CRATE}}"
     desc: Add all cross-compilation targets for the nightly toolchain
     cmds:
-      - rustup target add --toolchain {{.NIGHTLY}} i686-pc-windows-msvc
-      - rustup target add --toolchain {{.NIGHTLY}} x86_64-pc-windows-msvc
-      - rustup target add --toolchain {{.NIGHTLY}} aarch64-pc-windows-msvc
+      - rustup target add i686-pc-windows-msvc
+      - rustup target add x86_64-pc-windows-msvc
+      - rustup target add aarch64-pc-windows-msvc
 
   setup:cargo-xwin:
     desc: Install cargo-xwin for cross-compilation (Linux/macOS only)
@@ -67,6 +70,12 @@ tasks:
   # ---------------------------------------------------------------------------
   # Build trampolines
   # ---------------------------------------------------------------------------
+
+  trampoline:reproducible:
+    desc: Rebuild the checked-in launchers with the same pinned toolchain as CI
+    platforms: [linux, darwin]
+    cmds:
+      - bash scripts/build-trampolines.sh
 
   trampoline:build:
     desc: Build trampolines for all architectures using the appropriate method
@@ -102,21 +111,21 @@ tasks:
     platforms: [linux, darwin]
     dir: "{{.TRAMPOLINE_CRATE}}"
     cmds:
-      - cargo +{{.NIGHTLY}} xwin build --xwin-arch x86 --release --target i686-pc-windows-msvc
+      - cargo xwin build --locked --xwin-arch x86 --release --target i686-pc-windows-msvc
 
   trampoline:build:xwin:x86_64:
     desc: Cross-compile trampoline for x86_64 (via cargo xwin)
     platforms: [linux, darwin]
     dir: "{{.TRAMPOLINE_CRATE}}"
     cmds:
-      - cargo +{{.NIGHTLY}} xwin build --release --target x86_64-pc-windows-msvc
+      - cargo xwin build --locked --release --target x86_64-pc-windows-msvc
 
   trampoline:build:xwin:aarch64:
     desc: Cross-compile trampoline for aarch64 (via cargo xwin)
     platforms: [linux, darwin]
     dir: "{{.TRAMPOLINE_CRATE}}"
     cmds:
-      - cargo +{{.NIGHTLY}} xwin build --release --target aarch64-pc-windows-msvc
+      - cargo xwin build --locked --release --target aarch64-pc-windows-msvc
 
   # Native Windows builds
 
@@ -125,21 +134,21 @@ tasks:
     platforms: [windows]
     dir: "{{.TRAMPOLINE_CRATE}}"
     cmds:
-      - cargo build --release --target i686-pc-windows-msvc
+      - cargo build --locked --release --target i686-pc-windows-msvc
 
   trampoline:build:native:x86_64:
     desc: Build trampoline for x86_64 natively on Windows
     platforms: [windows]
     dir: "{{.TRAMPOLINE_CRATE}}"
     cmds:
-      - cargo build --release --target x86_64-pc-windows-msvc
+      - cargo build --locked --release --target x86_64-pc-windows-msvc
 
   trampoline:build:native:aarch64:
     desc: Build trampoline for aarch64 natively on Windows
     platforms: [windows]
     dir: "{{.TRAMPOLINE_CRATE}}"
     cmds:
-      - cargo build --release --target aarch64-pc-windows-msvc
+      - cargo build --locked --release --target aarch64-pc-windows-msvc
 
   # ---------------------------------------------------------------------------
   # Copy prebuilt executables

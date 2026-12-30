@@ -10,16 +10,46 @@ use uv_cache::Cache;
 use uv_configuration::{BuildKind, BuildOptions, BuildOutput, NoSources};
 use uv_distribution_filename::DistFilename;
 use uv_distribution_types::{
-    CachedDist, ConfigSettings, DependencyMetadata, DistributionId, ExtraBuildRequires,
-    ExtraBuildVariables, IndexCapabilities, IndexLocations, InstalledDist, IsBuildBackendError,
-    PackageConfigSettings, Requirement, Resolution, SourceDist,
+    BuildableSource, CachedDist, ConfigSettings, DependencyMetadata, DistributionId,
+    ExtraBuildRequires, ExtraBuildVariables, IndexCapabilities, IndexLocations, InstalledDist,
+    IsBuildBackendError, PackageConfigSettings, Requirement, SupportedVariantProperties,
 };
 use uv_git::GitResolver;
 use uv_normalize::PackageName;
-use uv_python::{Interpreter, PythonEnvironment};
+use uv_python_interpreter::{Interpreter, PythonEnvironment};
 use uv_workspace::WorkspaceCache;
 
-use crate::{BuildArena, BuildIsolation};
+use crate::{BuildArena, BuildIsolation, HashStrategy, ResolvedRequirements};
+
+/// Controls how source tree requirements influence workspace-member editability during lowering.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum SourceTreeEditablePolicy {
+    /// Use project-style semantics when lowering workspace members.
+    ///
+    /// Explicit source-tree editable settings are ignored, preserving the existing implicit
+    /// editable default for workspace members.
+    #[default]
+    Project,
+
+    /// Use tool-style semantics when lowering workspace members.
+    ///
+    /// Explicit source-tree editable settings are preserved, while implicit workspace members
+    /// default to non-editable.
+    Tool,
+}
+
+impl SourceTreeEditablePolicy {
+    /// Return the default editable mode for workspace members lowered under this policy.
+    ///
+    /// `explicit` is the explicit editable choice on the source tree being lowered, if any. In
+    /// `Tool` mode it propagates to workspace siblings; in `Project` mode it is ignored.
+    pub fn workspace_member_editable(self, explicit: Option<bool>) -> bool {
+        match self {
+            Self::Project => true,
+            Self::Tool => explicit.unwrap_or(false),
+        }
+    }
+}
 
 ///  Avoids cyclic crate dependencies between resolver, installer and builder.
 ///
@@ -55,7 +85,7 @@ use crate::{BuildArena, BuildIsolation};
 ///                    └────────────────┘
 /// ```
 ///
-/// Put in a different way, the types here allow `uv-resolver` to depend on `uv-build` and
+/// Put in a different way, the types here allow `uv-resolver` to depend on `uv-build-frontend` and
 /// `uv-build-frontend` to depend on `uv-resolver` without having actual crate dependencies between
 /// them.
 pub trait BuildContext {
@@ -65,6 +95,9 @@ pub trait BuildContext {
     // run async code to get the interpreter, to resolve the Python version.
     /// Return a reference to the interpreter.
     fn interpreter(&self) -> impl Future<Output = &Interpreter> + '_;
+
+    /// The explicit wheel variant target, if the user supplied one.
+    fn variants_target(&self) -> Option<&SupportedVariantProperties>;
 
     /// Return a reference to the cache.
     fn cache(&self) -> &Cache;
@@ -81,9 +114,8 @@ pub trait BuildContext {
     /// Return a reference to any pre-defined static metadata.
     fn dependency_metadata(&self) -> &DependencyMetadata;
 
-    /// Whether source distribution building or pre-built wheels is disabled.
+    /// Whether building source distributions or installing pre-built wheels is disabled.
     ///
-    /// This [`BuildContext::setup_build`] calls will fail if builds are disabled.
     /// This method exists to avoid fetching source distributions if we know we can't build them.
     fn build_options(&self) -> &BuildOptions;
 
@@ -99,6 +131,11 @@ pub trait BuildContext {
     /// Whether to incorporate `tool.uv.sources` when resolving requirements.
     fn sources(&self) -> &NoSources;
 
+    /// How source tree requirements should influence workspace-member editability.
+    fn source_tree_editable_policy(&self) -> SourceTreeEditablePolicy {
+        SourceTreeEditablePolicy::Project
+    }
+
     /// The index locations being searched.
     fn locations(&self) -> &IndexLocations;
 
@@ -111,36 +148,46 @@ pub trait BuildContext {
     /// Get the extra build variables.
     fn extra_build_variables(&self) -> &ExtraBuildVariables;
 
-    /// Resolve the given requirements into a ready-to-install set of package versions.
+    /// Resolve build requirements.
+    ///
+    /// Pass `None` for the initial requirements, such as `build-system.requires`. When adding
+    /// requirements returned by a build backend, pass the previous resolution's [`HashStrategy`]
+    /// to preserve the hashes already collected. When build dependency hashes are required,
+    /// backend output cannot add hashes to this set.
     fn resolve<'a>(
         &'a self,
         requirements: &'a [Requirement],
+        hash_override: Option<&'a HashStrategy>,
         build_stack: &'a BuildStack,
-    ) -> impl Future<Output = Result<Resolution, impl IsBuildBackendError>> + 'a;
+    ) -> impl Future<Output = Result<ResolvedRequirements, impl IsBuildBackendError>> + 'a;
 
     /// Install the given set of package versions into the virtual environment. The environment must
     /// use the same base Python as [`BuildContext::interpreter`]
     fn install<'a>(
         &'a self,
-        resolution: &'a Resolution,
+        requirements: &'a ResolvedRequirements,
         venv: &'a PythonEnvironment,
         build_stack: &'a BuildStack,
     ) -> impl Future<Output = Result<Vec<CachedDist>, impl IsBuildBackendError>> + 'a;
 
     /// Set up a source distribution build by installing the required dependencies. A wrapper for
-    /// `uv_build::SourceBuild::setup`.
+    /// `uv_build_frontend::SourceBuild::setup`.
     ///
     /// For PEP 517 builds, this calls `get_requires_for_build_wheel`.
     ///
+    /// Callers are responsible for enforcing [`BuildOptions`] for the source distribution itself.
+    /// Build dependencies are still resolved and installed using [`Self::build_options`].
+    ///
     /// `version_id` is for error reporting only.
-    /// `dist` is for safety checks and may be null for editable builds.
+    /// `buildable_source` identifies the distribution or URL being built, if known.
     fn setup_build<'a>(
         &'a self,
         source: &'a Path,
         subdirectory: Option<&'a Path>,
         install_path: &'a Path,
+        stop_discovery_at: Option<&'a Path>,
         version_id: Option<&'a str>,
-        dist: Option<&'a SourceDist>,
+        buildable_source: Option<&'a BuildableSource<'a>>,
         sources: &'a NoSources,
         build_kind: BuildKind,
         build_output: BuildOutput,
@@ -164,12 +211,12 @@ pub trait BuildContext {
     ) -> impl Future<Output = Result<Option<DistFilename>, impl IsBuildBackendError>> + 'a;
 }
 
-/// A wrapper for `uv_build::SourceBuild` to avoid cyclical crate dependencies.
+/// A wrapper for `uv_build_frontend::SourceBuild` to avoid cyclical crate dependencies.
 ///
-/// You can either call only `wheel()` to build the wheel directly, call only `metadata()` to get
-/// the metadata without performing the actual or first call `metadata()` and then `wheel()`.
+/// You can call [`Self::wheel`] to build the wheel directly, call [`Self::metadata`] to get
+/// the metadata without building the wheel, or call [`Self::metadata`] before [`Self::wheel`].
 pub trait SourceBuildTrait {
-    /// A wrapper for `uv_build::SourceBuild::get_metadata_without_build`.
+    /// A wrapper for `uv_build_frontend::SourceBuild::get_metadata_without_build`.
     ///
     /// For PEP 517 builds, this calls `prepare_metadata_for_build_wheel`
     ///
@@ -177,7 +224,7 @@ pub trait SourceBuildTrait {
     /// `prepare_metadata_for_build_wheel` hook exists
     fn metadata(&mut self) -> impl Future<Output = Result<Option<PathBuf>, AnyErrorBuild>>;
 
-    /// A wrapper for `uv_build::SourceBuild::build`.
+    /// A wrapper for `uv_build_frontend::SourceBuild::build`.
     ///
     /// For PEP 517 builds, this calls `build_wheel`.
     ///
@@ -190,10 +237,21 @@ pub trait SourceBuildTrait {
     ) -> impl Future<Output = Result<String, AnyErrorBuild>> + 'a;
 }
 
-/// A wrapper for [`uv_installer::SitePackages`]
+/// Provides access to installed distributions during resolution.
 pub trait InstalledPackagesProvider: Clone + Send + Sync + 'static {
     fn iter(&self) -> impl Iterator<Item = &InstalledDist>;
     fn get_packages(&self, name: &PackageName) -> Vec<&InstalledDist>;
+}
+
+impl<Provider: InstalledPackagesProvider> InstalledPackagesProvider for Option<Provider> {
+    fn iter(&self) -> impl Iterator<Item = &InstalledDist> {
+        self.as_ref().into_iter().flat_map(Provider::iter)
+    }
+
+    fn get_packages(&self, name: &PackageName) -> Vec<&InstalledDist> {
+        self.as_ref()
+            .map_or_else(Vec::new, |provider| provider.get_packages(name))
+    }
 }
 
 /// An [`InstalledPackagesProvider`] with no packages in it.
@@ -210,18 +268,18 @@ impl InstalledPackagesProvider for EmptyInstalledPackages {
     }
 }
 
-/// [`anyhow::Error`]-like wrapper type for [`BuildDispatch`] method return values, that also makes
-/// [`IsBuildBackendError`] work as [`thiserror`] `#[source]`.
+/// An [`anyhow::Error`]-like wrapper for [`SourceBuildTrait`] method return values that supports
+/// [`IsBuildBackendError`] as a [`thiserror`] `#[source]`.
 ///
-/// The errors types have the same problem as [`BuildDispatch`] generally: The `uv-resolver`,
-/// `uv-installer` and `uv-build-frontend` error types all reference each other:
+/// The `uv-resolver`, `uv-installer`, and `uv-build-frontend` crates need to propagate each other's
+/// errors without introducing cyclic dependencies.
 /// Resolution and installation may need to build packages, while the build frontend needs to
 /// resolve and install for the PEP 517 build environment.
 ///
-/// Usually, [`anyhow::Error`] is opaque error type of choice. In this case though, we error type
-/// that we can inspect on whether it's a build backend error with [`IsBuildBackendError`], and
+/// Usually, [`anyhow::Error`] is the opaque error type of choice. Here, the error type must also
+/// classify user failures and build backend failures through [`IsBuildBackendError`], and
 /// [`anyhow::Error`] does not allow attaching more traits. The next choice would be
-/// `Box<dyn std::error::Error + IsBuildFrontendError + Send + Sync + 'static>`, but [`thiserror`]
+/// `Box<dyn IsBuildBackendError>`, but [`thiserror`]
 /// complains about the internal `AsDynError` not being implemented when being used as `#[source]`.
 /// This struct is an otherwise transparent error wrapper that thiserror recognizes.
 pub struct AnyErrorBuild(Box<dyn IsBuildBackendError>);
@@ -254,6 +312,12 @@ impl std::error::Error for AnyErrorBuild {
     }
 }
 
+impl uv_errors::Hinted for AnyErrorBuild {
+    fn hints(&self) -> uv_errors::Hints<'_> {
+        self.0.hints()
+    }
+}
+
 impl<T: IsBuildBackendError> From<T> for AnyErrorBuild {
     fn from(err: T) -> Self {
         Self(Box::new(err))
@@ -273,11 +337,6 @@ impl Deref for AnyErrorBuild {
 pub struct BuildStack(FxHashSet<DistributionId>);
 
 impl BuildStack {
-    /// Return an empty stack.
-    pub fn empty() -> Self {
-        Self(FxHashSet::default())
-    }
-
     pub fn contains(&self, id: &DistributionId) -> bool {
         self.0.contains(id)
     }

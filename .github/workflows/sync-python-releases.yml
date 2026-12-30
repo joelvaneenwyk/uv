@@ -9,51 +9,76 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: sync-python-releases
+  cancel-in-progress: false
+
+env:
+  UV_LOCKED: 1
+
 jobs:
   sync:
     if: github.repository == 'astral-sh/uv'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
+    environment:
+      name: automations
+      deployment: false
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+      id-token: write # for the credential broker
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           persist-credentials: false
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - uses: $/.github/actions/setup-uv-toolchain
         with:
-          version: "latest"
           enable-cache: true
-      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: false
       - name: Sync Python Releases
-        run: |
-          uv run -- fetch-download-metadata.py
-        working-directory: ./crates/uv-python
+        run: uv run --locked --python 3.12 --no-build --script fetch-download-metadata.py
+        working-directory: ./crates/uv-python-managed
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Sync Sysconfig Targets
-        run: ${GITHUB_WORKSPACE}/crates/uv-dev/sync_sysconfig_targets.sh
+        run: uv run --only-group=jaq --python 3.12 ./sync_sysconfig_targets.sh
         working-directory: ./crates/uv-dev
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: "Update Python version constants"
-        run: uv run --no-project scripts/sync-python-version-constants.py
+        run: uv run --locked --python 3.12 --no-build --script scripts/sync-python-version-constants.py
 
-      - name: "Create Pull Request"
-        uses: peter-evans/create-pull-request@c0f553fe549906ede9cf27b5156039d195d2ece0 # v8.1.0
+      - name: "Stage Python release files"
+        run: |
+          git add -- \
+            .python-versions \
+            crates/uv-test/src/lib.rs \
+            crates/uv-dev/src/generate_sysconfig_mappings.rs \
+            crates/uv-python-managed/download-metadata.json \
+            crates/uv-python-managed/src/sysconfig/generated_mappings.rs
+
+      - name: "Get uv token"
+        id: token
+        uses: astral-sh/github-actions/simple-token-service@7bbc49eb2b2fb43532bb65b0bc4d74bb073ba10c # 2026.12.21
         with:
-          commit-message: "Sync latest Python releases"
-          add-paths: |
-            crates/uv-python/download-metadata.json
-            crates/uv-dev/src/generate_sysconfig_mappings.rs
-            crates/uv-python/src/sysconfig/generated_mappings.rs
-            crates/uv-test/src/lib.rs
-          branch: "sync-python-releases"
+          exchange-url: ${{ secrets.STS_API_URL }}/exchange
+          audience: ${{ secrets.STS_API_URL }}
+          repository: astral-sh/uv
+          permissions: |
+            contents: write
+            pull_requests: write
+
+      - name: "Sync Python release pull request"
+        uses: astral-sh/github-actions/sync-pr@7bbc49eb2b2fb43532bb65b0bc4d74bb073ba10c # 2026.12.21
+        with:
+          token: ${{ steps.token.outputs.token }}
+          bot-name: "astral-automations-bot[bot]"
+          bot-email: "305554984+astral-automations-bot[bot]@users.noreply.github.com"
+          branch: sync-python-releases
           title: "Sync latest Python releases"
           body: "Automated update for Python releases."
-          base: "main"
           draft: true

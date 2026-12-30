@@ -1,22 +1,26 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use anyhow::{Context, Result};
 use reqsign::aws::DefaultSigner as AwsDefaultSigner;
+use reqsign::azure::DefaultSigner as AzureDefaultSigner;
 use reqsign::google::DefaultSigner as GcsDefaultSigner;
 use tracing::debug;
-use url::Url;
+use url::ParseError;
 
 use uv_preview::{Preview, PreviewFeature};
+use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 use uv_warnings::warn_user_once;
 
 use crate::Credentials;
 use crate::credentials::Token;
+use crate::index::is_path_prefix;
 use crate::realm::{Realm, RealmRef};
 
 /// The [`Realm`] for the Hugging Face platform.
 static HUGGING_FACE_REALM: LazyLock<Realm> = LazyLock::new(|| {
-    let url = Url::parse("https://huggingface.co").expect("Failed to parse Hugging Face URL");
+    let url = SafeUrl::parse("https://huggingface.co").expect("Failed to parse Hugging Face URL");
     Realm::from(&url)
 });
 
@@ -43,7 +47,7 @@ pub(crate) struct HuggingFaceProvider;
 
 impl HuggingFaceProvider {
     /// Returns the credentials for the Hugging Face platform, if available.
-    pub(crate) fn credentials_for(url: &Url) -> Option<Credentials> {
+    pub(crate) fn credentials_for(url: &SafeUrl) -> Option<Credentials> {
         if RealmRef::from(url) == *HUGGING_FACE_REALM {
             if let Some(token) = HUGGING_FACE_TOKEN.as_ref() {
                 return Some(Credentials::Bearer {
@@ -55,12 +59,9 @@ impl HuggingFaceProvider {
     }
 }
 
-/// The [`Url`] for the S3 endpoint, if set.
-static S3_ENDPOINT_REALM: LazyLock<Option<Realm>> = LazyLock::new(|| {
-    let s3_endpoint_url = std::env::var(EnvVars::UV_S3_ENDPOINT_URL).ok()?;
-    let url = Url::parse(&s3_endpoint_url).expect("Failed to parse S3 endpoint URL");
-    Some(Realm::from(&url))
-});
+/// The [`SafeUrl`] for the S3 endpoint, if set.
+static S3_ENDPOINT_URL: LazyLock<Result<Option<SafeUrl>, ParseError>> =
+    LazyLock::new(|| endpoint_url(EnvVars::UV_S3_ENDPOINT_URL));
 
 /// A provider for authentication credentials for S3 endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,8 +69,12 @@ pub(crate) struct S3EndpointProvider;
 
 impl S3EndpointProvider {
     /// Returns `true` if the URL matches the configured S3 endpoint.
-    pub(crate) fn is_s3_endpoint(url: &Url, preview: Preview) -> bool {
-        if let Some(s3_endpoint_realm) = S3_ENDPOINT_REALM.as_ref().map(RealmRef::from) {
+    pub(crate) fn is_s3_endpoint(url: &SafeUrl, preview: Preview) -> Result<bool> {
+        if let Some(s3_endpoint_url) = S3_ENDPOINT_URL
+            .as_ref()
+            .map_err(|error| *error)
+            .with_context(|| format!("Invalid `{}`", EnvVars::UV_S3_ENDPOINT_URL))?
+        {
             if !preview.is_enabled(PreviewFeature::S3Endpoint) {
                 warn_user_once!(
                     "The `s3-endpoint` option is experimental and may change without warning. Pass `--preview-features {}` to disable this warning.",
@@ -77,13 +82,13 @@ impl S3EndpointProvider {
                 );
             }
 
-            // Treat any URL on the same domain or subdomain as available for S3 signing.
-            let realm = RealmRef::from(url);
-            if realm == s3_endpoint_realm || realm.is_subdomain_of(s3_endpoint_realm) {
-                return true;
+            // Treat any URL under the endpoint path on the same domain or subdomain as available
+            // for S3 signing.
+            if is_endpoint_url(url, s3_endpoint_url) {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     /// Creates a new S3 signer with the configured region.
@@ -104,12 +109,9 @@ impl S3EndpointProvider {
     }
 }
 
-/// The [`Url`] for the GCS endpoint, if set.
-static GCS_ENDPOINT_REALM: LazyLock<Option<Realm>> = LazyLock::new(|| {
-    let gcs_endpoint_url = std::env::var(EnvVars::UV_GCS_ENDPOINT_URL).ok()?;
-    let url = Url::parse(&gcs_endpoint_url).expect("Failed to parse GCS endpoint URL");
-    Some(Realm::from(&url))
-});
+/// The [`SafeUrl`] for the GCS endpoint, if set.
+static GCS_ENDPOINT_URL: LazyLock<Result<Option<SafeUrl>, ParseError>> =
+    LazyLock::new(|| endpoint_url(EnvVars::UV_GCS_ENDPOINT_URL));
 
 /// A provider for authentication credentials for GCS endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,8 +119,12 @@ pub(crate) struct GcsEndpointProvider;
 
 impl GcsEndpointProvider {
     /// Returns `true` if the URL matches the configured GCS endpoint.
-    pub(crate) fn is_gcs_endpoint(url: &Url, preview: Preview) -> bool {
-        if let Some(gcs_endpoint_realm) = GCS_ENDPOINT_REALM.as_ref().map(RealmRef::from) {
+    pub(crate) fn is_gcs_endpoint(url: &SafeUrl, preview: Preview) -> Result<bool> {
+        if let Some(gcs_endpoint_url) = GCS_ENDPOINT_URL
+            .as_ref()
+            .map_err(|error| *error)
+            .with_context(|| format!("Invalid `{}`", EnvVars::UV_GCS_ENDPOINT_URL))?
+        {
             if !preview.is_enabled(PreviewFeature::GcsEndpoint) {
                 warn_user_once!(
                     "The `gcs-endpoint` option is experimental and may change without warning. Pass `--preview-features {}` to disable this warning.",
@@ -126,13 +132,13 @@ impl GcsEndpointProvider {
                 );
             }
 
-            // Treat any URL on the same domain or subdomain as available for GCS signing.
-            let realm = RealmRef::from(url);
-            if realm == gcs_endpoint_realm || realm.is_subdomain_of(gcs_endpoint_realm) {
-                return true;
+            // Treat any URL under the endpoint path on the same domain or subdomain as available
+            // for GCS signing.
+            if is_endpoint_url(url, gcs_endpoint_url) {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     /// Creates a new GCS signer.
@@ -141,5 +147,98 @@ impl GcsEndpointProvider {
     /// should be cached.
     pub(crate) fn create_signer() -> GcsDefaultSigner {
         reqsign::google::default_signer("storage.googleapis.com")
+    }
+}
+
+/// The [`SafeUrl`] for the Azure endpoint, if set.
+static AZURE_ENDPOINT_URL: LazyLock<Result<Option<SafeUrl>, ParseError>> =
+    LazyLock::new(|| endpoint_url(EnvVars::UV_AZURE_ENDPOINT_URL));
+
+/// A provider for authentication credentials for Azure endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AzureEndpointProvider;
+
+impl AzureEndpointProvider {
+    /// Returns `true` if the URL matches the configured Azure endpoint.
+    pub fn is_azure_endpoint(url: &SafeUrl, preview: Preview) -> Result<bool> {
+        if let Some(azure_endpoint_url) = AZURE_ENDPOINT_URL
+            .as_ref()
+            .map_err(|error| *error)
+            .with_context(|| format!("Invalid `{}`", EnvVars::UV_AZURE_ENDPOINT_URL))?
+        {
+            if !preview.is_enabled(PreviewFeature::AzureEndpoint) {
+                warn_user_once!(
+                    "The `azure-endpoint` option is experimental and may change without warning. Pass `--preview-features {}` to disable this warning.",
+                    PreviewFeature::AzureEndpoint
+                );
+            }
+
+            // Treat any URL under the endpoint path on the same domain or subdomain as available
+            // for Azure signing.
+            if is_endpoint_url(url, azure_endpoint_url) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Creates a new Azure signer using the default Azure credential chain.
+    ///
+    /// This is potentially expensive as it may invoke credential helpers, so the result
+    /// should be cached.
+    pub(crate) fn create_signer() -> AzureDefaultSigner {
+        reqsign::azure::default_signer()
+    }
+}
+
+/// Returns the configured endpoint [`SafeUrl`], if set and valid.
+fn endpoint_url(env_var: &str) -> Result<Option<SafeUrl>, ParseError> {
+    let Some(endpoint_url) = std::env::var(env_var).ok() else {
+        return Ok(None);
+    };
+    SafeUrl::parse_relaxed(&endpoint_url).map(Some)
+}
+
+/// Returns `true` if `url` is within the configured S3, GCS, or Azure-compatible endpoint URL.
+///
+/// The URL must be in the same realm, or a subdomain of the endpoint realm, and must be under the
+/// endpoint path using complete path-segment prefix matching.
+fn is_endpoint_url(url: &SafeUrl, endpoint_url: &SafeUrl) -> bool {
+    let endpoint_realm = RealmRef::from(endpoint_url);
+    let realm = RealmRef::from(url);
+    if realm != endpoint_realm && !realm.is_subdomain_of(endpoint_realm) {
+        return false;
+    }
+
+    is_path_prefix(endpoint_url.path(), url.path())
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case("https://example.com/private", true; "exact path")]
+    #[test_case("https://example.com/private/", true; "trailing slash")]
+    #[test_case("https://example.com/private/packages/anyio.whl", true; "descendant path")]
+    #[test_case("https://example.com/public", false; "different path")]
+    #[test_case("https://example.com/private-bucket", false; "hyphenated segment")]
+    #[test_case("https://example.com/privatebucket", false; "extended segment")]
+    #[test_case("https://bucket.example.com/private/package.whl", true; "subdomain with path prefix")]
+    #[test_case("https://bucket.example.com/public/package.whl", false; "subdomain with different path")]
+    fn test_endpoint_url_matches_path_prefix(url: &str, is_match: bool) {
+        let endpoint_url =
+            SafeUrl::parse("https://example.com/private").expect("valid endpoint URL");
+        let url = SafeUrl::parse(url).expect("valid request URL");
+        assert_eq!(is_endpoint_url(&url, &endpoint_url), is_match);
+    }
+
+    #[test_case("https://example.com/package.whl"; "same host")]
+    #[test_case("https://bucket.example.com/package.whl"; "subdomain")]
+    fn test_endpoint_url_root_path_matches_all_paths(url: &str) {
+        let endpoint_url = SafeUrl::parse("https://example.com").expect("valid endpoint URL");
+        let url = SafeUrl::parse(url).expect("valid request URL");
+        assert!(is_endpoint_url(&url, &endpoint_url));
     }
 }

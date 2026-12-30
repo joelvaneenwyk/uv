@@ -6,6 +6,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use uv_client::BaseClientBuilder;
 use uv_configuration::ProxyUrl;
+use uv_redacted::SafeUrl;
 
 #[tokio::test]
 async fn http_proxy() -> Result<()> {
@@ -26,14 +27,11 @@ async fn http_proxy() -> Result<()> {
     // Create a client with the proxy.
     let client = BaseClientBuilder::default()
         .http_proxy(Some(proxy_server.uri().parse::<ProxyUrl>()?))
-        .build();
+        .build()?;
 
     // Make a request to the target.
-    let response = client
-        .for_host(&target_server.uri().parse()?)
-        .get(target_server.uri())
-        .send()
-        .await?;
+    let target_url = SafeUrl::parse_relaxed(&target_server.uri())?;
+    let response = client.for_host(&target_url).get(target_url).send().await?;
 
     assert_eq!(response.status(), 200);
 
@@ -67,14 +65,11 @@ async fn no_proxy() -> Result<()> {
     let client = BaseClientBuilder::default()
         .http_proxy(Some(proxy_server.uri().parse::<ProxyUrl>()?))
         .no_proxy(Some(vec![target_host]))
-        .build();
+        .build()?;
 
     // Make a request to the target.
-    let response = client
-        .for_host(&target_server.uri().parse()?)
-        .get(target_server.uri())
-        .send()
-        .await?;
+    let target_url = SafeUrl::parse_relaxed(&target_server.uri())?;
+    let response = client.for_host(&target_url).get(target_url).send().await?;
 
     assert_eq!(response.status(), 200);
 
